@@ -1,0 +1,24 @@
+{
+  "build": {
+    "beforeBuildCommand": "node scripts/prepare-windows.mjs && npm run build"
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "speech/": "speech/",
+      "target/windows-helper/uv.exe": "speech/uv.exe",
+      "target/windows-helper/uv-LICENSE-APACHE": "speech/uv-LICENSE-APACHE",
+      "target/windows-helper/uv-LICENSE-MIT": "speech/uv-LICENSE-MIT"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["Russian", "English"]
+      }
+    }
+  }
+}

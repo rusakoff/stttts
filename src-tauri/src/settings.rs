@@ -1,0 +1,305 @@
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const KEY_NAMES: &[&str] = &[
+    "OPENCODE_GO_API_KEY",
+    "OPENCODEGO_API_KEY",
+    "OPENCODE_API_KEY",
+    "OPENCODE_GO_KEY",
+    "OPENCODE_KEY",
+];
+#[cfg(any(target_os = "macos", windows))]
+const KEYCHAIN_SERVICE: &str = "ru.local.efir";
+#[cfg(any(target_os = "macos", windows))]
+const KEYCHAIN_ACCOUNT: &str = "OpenCode Go";
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TtsEngine {
+    #[cfg_attr(not(target_os = "macos"), default)]
+    Vosk,
+    #[cfg_attr(target_os = "macos", default)]
+    Silero,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SileroVoice {
+    Aidar,
+    Baya,
+    Kseniya,
+    #[default]
+    Xenia,
+    Eugene,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub model: String,
+    pub topic: String,
+    pub prompt: String,
+    pub voice: u8,
+    pub tts_engine: TtsEngine,
+    pub silero_voice: SileroVoice,
+    pub auto_speak: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            model: "deepseek-v4.1-flash".into(),
+            topic: String::new(),
+            prompt: "Ты голосовой собеседник. Отвечай по-русски, кратко и естественно. Формулируй ответ так, чтобы его было удобно слушать.".into(),
+            voice: 2,
+            tts_engine: TtsEngine::default(),
+            silero_voice: SileroVoice::Xenia,
+            auto_speak: true,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeySource {
+    Keychain,
+    Environment,
+    File,
+    Missing,
+}
+
+pub struct Store {
+    path: PathBuf,
+    dotenv: Vec<PathBuf>,
+}
+
+impl Store {
+    pub fn new(path: PathBuf) -> Self {
+        let mut dotenv = vec![path.join(".env")];
+        if let Ok(cwd) = std::env::current_dir() {
+            dotenv.push(cwd.join(".env"));
+            if cwd.ends_with("src-tauri") {
+                if let Some(parent) = cwd.parent() {
+                    dotenv.push(parent.join(".env"));
+                }
+            }
+        }
+        // The build in the workspace can also be opened directly from Finder.
+        if let Ok(binary) = std::env::current_exe() {
+            dotenv.extend(
+                binary
+                    .ancestors()
+                    .filter(|path| path.join("src-tauri/tauri.conf.json").is_file())
+                    .map(|path| path.join(".env")),
+            );
+        }
+        Self { path, dotenv }
+    }
+
+    pub fn load(&self) -> Result<Settings, String> {
+        match std::fs::read(self.path.join("settings.json")) {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map_err(|error| format!("Не удалось прочитать настройки: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(error) => Err(format!("Не удалось открыть настройки: {error}")),
+        }
+    }
+
+    pub fn save(&self, mut settings: Settings) -> Result<(), String> {
+        settings.model = settings
+            .model
+            .trim()
+            .trim_start_matches("opencode-go/")
+            .to_owned();
+        settings.topic = settings.topic.trim().to_owned();
+        settings.prompt = settings.prompt.trim().to_owned();
+        if settings.model.is_empty()
+            || settings.model.len() > 128
+            || !settings
+                .model
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            || settings.voice > 4
+            || settings.topic.chars().count() > 240
+            || settings.prompt.chars().count() > 8000
+        {
+            return Err("Проверьте ID модели, длину темы и промпта и выбранный голос.".into());
+        }
+        self.write(
+            &self.path.join("settings.json"),
+            &serde_json::to_vec_pretty(&settings).map_err(|error| error.to_string())?,
+        )
+    }
+
+    pub fn set_key(&self, key: Option<String>) -> Result<(), String> {
+        let key = key.as_deref().map(str::trim).filter(|key| !key.is_empty());
+        if key
+            .is_some_and(|key| key.len() > 1024 || !key.bytes().all(|byte| byte.is_ascii_graphic()))
+        {
+            return Err("Вставьте API-ключ целиком, без пробелов и переносов строки.".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use security_framework::passwords::{delete_generic_password, set_generic_password};
+            let result = match key {
+                Some(key) => {
+                    set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, key.as_bytes())
+                }
+                None => {
+                    delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).or_else(|error| {
+                        if error.code() == -25300 {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    })
+                }
+            };
+            result
+                .map_err(|error| format!("Не удалось обновить ключ в связке ключей macOS: {error}"))
+        }
+        #[cfg(windows)]
+        {
+            let result = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).and_then(
+                |entry| match key {
+                    Some(key) => entry.set_password(key),
+                    None => match entry.delete_credential() {
+                        Err(keyring::Error::NoEntry) => Ok(()),
+                        result => result,
+                    },
+                },
+            );
+            result.map_err(|error| {
+                format!("Не удалось обновить ключ в диспетчере учётных данных Windows: {error}")
+            })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let path = self.path.join("opencode-key");
+            match key {
+                Some(key) => self.write(&path, key.as_bytes()),
+                None => match std::fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.to_string()),
+                },
+            }
+        }
+    }
+
+    pub fn key(&self) -> (Option<String>, KeySource) {
+        if let Some(key) = self.stored_key() {
+            return (Some(key), KeySource::Keychain);
+        }
+        for name in KEY_NAMES {
+            if let Ok(key) = std::env::var(name) {
+                if !key.trim().is_empty() {
+                    return (Some(key.trim().to_owned()), KeySource::Environment);
+                }
+            }
+        }
+        for path in &self.dotenv {
+            if let Ok(entries) = dotenvy::from_path_iter(path) {
+                let key = entries.flatten().find_map(|(name, value)| {
+                    (KEY_NAMES.contains(&name.as_str()) && !value.trim().is_empty())
+                        .then(|| value.trim().to_owned())
+                });
+                if let Some(key) = key {
+                    return (Some(key), KeySource::File);
+                }
+            }
+        }
+        (None, KeySource::Missing)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stored_key(&self) -> Option<String> {
+        let bytes =
+            security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+                .ok()?;
+        String::from_utf8(bytes).ok().filter(|key| !key.is_empty())
+    }
+
+    #[cfg(windows)]
+    fn stored_key(&self) -> Option<String> {
+        keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+            .ok()?
+            .get_password()
+            .ok()
+            .filter(|key| !key.is_empty())
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn stored_key(&self) -> Option<String> {
+        std::fs::read_to_string(self.path.join("opencode-key"))
+            .ok()
+            .filter(|key| !key.is_empty())
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&self.path)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(&self.path)?;
+            temporary.write_all(bytes)?;
+            temporary.persist(path)?;
+            Ok(())
+        };
+        write().map_err(|error| format!("Не удалось сохранить настройки: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_platform_default_until_an_engine_is_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().to_owned());
+        let expected = if cfg!(target_os = "macos") {
+            TtsEngine::Silero
+        } else {
+            TtsEngine::Vosk
+        };
+        assert_eq!(store.load().unwrap().tts_engine, expected);
+
+        std::fs::write(directory.path().join("settings.json"), r#"{"voice":4}"#).unwrap();
+        assert_eq!(store.load().unwrap().tts_engine, expected);
+
+        let mut settings = store.load().unwrap();
+        settings.tts_engine = TtsEngine::Vosk;
+        store.save(settings).unwrap();
+        assert_eq!(store.load().unwrap().tts_engine, TtsEngine::Vosk);
+    }
+
+    #[test]
+    fn keeps_legacy_vosk_voice_when_switching_engines() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().to_owned());
+        std::fs::write(
+            directory.path().join("settings.json"),
+            r#"{"voice":4,"autoSpeak":false,"topic":"Русский язык"}"#,
+        )
+        .unwrap();
+
+        let mut settings = store.load().unwrap();
+        assert!(matches!(settings.silero_voice, SileroVoice::Xenia));
+        settings.tts_engine = TtsEngine::Silero;
+        settings.silero_voice = SileroVoice::Eugene;
+        store.save(settings).unwrap();
+
+        let mut settings = store.load().unwrap();
+        assert!(matches!(settings.tts_engine, TtsEngine::Silero));
+        assert!(matches!(settings.silero_voice, SileroVoice::Eugene));
+        assert_eq!(settings.voice, 4);
+        assert!(!settings.auto_speak);
+        assert_eq!(settings.topic, "Русский язык");
+
+        settings.tts_engine = TtsEngine::Vosk;
+        store.save(settings).unwrap();
+        let settings = store.load().unwrap();
+        assert!(matches!(settings.tts_engine, TtsEngine::Vosk));
+        assert!(matches!(settings.silero_voice, SileroVoice::Eugene));
+    }
+}

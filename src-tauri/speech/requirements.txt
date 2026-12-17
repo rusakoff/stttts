@@ -1,0 +1,5 @@
+sherpa-onnx==2.0.4
+vosk-tts==0.3.61
+tokenizers==0.22.2
+num2words==0.5.14
+msvc-runtime==14.51.36231 ; sys_platform == "win32"
