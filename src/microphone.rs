@@ -2,7 +2,6 @@
 use crate::live_voice::{FRAME, TurnDetector, TurnEvent};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -20,7 +19,6 @@ pub struct Microphone {
 struct Capture {
     stop: mpsc::Sender<()>,
     audio: JoinHandle<Result<Vec<u8>, String>>,
-    level: Arc<AtomicU32>,
     #[cfg(not(target_os = "macos"))]
     live: Option<Arc<Mutex<LiveGate>>>,
 }
@@ -105,12 +103,10 @@ impl Microphone {
         check_permission()?;
         let (ready_send, ready_receive) = mpsc::channel();
         let (stop, stop_receive) = mpsc::channel();
-        let level = Arc::new(AtomicU32::new(0));
-        let thread_level = Arc::clone(&level);
         let audio = thread::Builder::new()
             .name("microphone".into())
             .spawn(move || {
-                let (stream, data, rate) = match input_stream(thread_level) {
+                let (stream, data, rate) = match input_stream() {
                     Ok(input) => input,
                     Err(error) => {
                         let _ = ready_send.send(Err(error.clone()));
@@ -133,7 +129,6 @@ impl Microphone {
         *capture = Some(Capture {
             stop,
             audio,
-            level,
             #[cfg(not(target_os = "macos"))]
             live,
         });
@@ -149,19 +144,6 @@ impl Microphone {
             .join()
             .map_err(|_| "Запись микрофона прервалась.".to_owned())?
     }
-
-    pub fn level(&self) -> f32 {
-        self.capture
-            .try_lock()
-            .ok()
-            .and_then(|capture| {
-                capture
-                    .as_ref()
-                    .map(|capture| capture.level.load(Ordering::Relaxed))
-            })
-            .map(f32::from_bits)
-            .unwrap_or(0.0)
-    }
 }
 
 struct Samples {
@@ -169,7 +151,7 @@ struct Samples {
     error: Option<String>,
 }
 
-fn input_stream(level: Arc<AtomicU32>) -> Result<(cpal::Stream, Arc<Mutex<Samples>>, u32), String> {
+fn input_stream() -> Result<(cpal::Stream, Arc<Mutex<Samples>>, u32), String> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or("Микрофон не найден. Проверьте устройство ввода.")?;
@@ -182,17 +164,17 @@ fn input_stream(level: Arc<AtomicU32>) -> Result<(cpal::Stream, Arc<Mutex<Sample
         error: None,
     }));
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, &config, &data, level, limit),
-        SampleFormat::F64 => build::<f64>(&device, &config, &data, level, limit),
-        SampleFormat::I8 => build::<i8>(&device, &config, &data, level, limit),
-        SampleFormat::I16 => build::<i16>(&device, &config, &data, level, limit),
-        SampleFormat::I24 => build::<cpal::I24>(&device, &config, &data, level, limit),
-        SampleFormat::I32 => build::<i32>(&device, &config, &data, level, limit),
-        SampleFormat::I64 => build::<i64>(&device, &config, &data, level, limit),
-        SampleFormat::U8 => build::<u8>(&device, &config, &data, level, limit),
-        SampleFormat::U16 => build::<u16>(&device, &config, &data, level, limit),
-        SampleFormat::U32 => build::<u32>(&device, &config, &data, level, limit),
-        SampleFormat::U64 => build::<u64>(&device, &config, &data, level, limit),
+        SampleFormat::F32 => build::<f32>(&device, &config, &data, limit),
+        SampleFormat::F64 => build::<f64>(&device, &config, &data, limit),
+        SampleFormat::I8 => build::<i8>(&device, &config, &data, limit),
+        SampleFormat::I16 => build::<i16>(&device, &config, &data, limit),
+        SampleFormat::I24 => build::<cpal::I24>(&device, &config, &data, limit),
+        SampleFormat::I32 => build::<i32>(&device, &config, &data, limit),
+        SampleFormat::I64 => build::<i64>(&device, &config, &data, limit),
+        SampleFormat::U8 => build::<u8>(&device, &config, &data, limit),
+        SampleFormat::U16 => build::<u16>(&device, &config, &data, limit),
+        SampleFormat::U32 => build::<u32>(&device, &config, &data, limit),
+        SampleFormat::U64 => build::<u64>(&device, &config, &data, limit),
         _ => return Err("Микрофон использует неподдерживаемый звуковой формат.".into()),
     }
     .map_err(audio_error)?;
@@ -204,7 +186,6 @@ fn build<T: SizedSample>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     data: &Arc<Mutex<Samples>>,
-    level: Arc<AtomicU32>,
     limit: usize,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
@@ -218,17 +199,14 @@ where
         move |input: &[T], _| {
             let Ok(mut data) = samples.lock() else { return };
             let remaining = limit.saturating_sub(data.mono.len());
-            let mut peak = 0.0_f32;
             for frame in input.chunks_exact(channels).take(remaining) {
                 let sample = frame
                     .iter()
                     .map(|value| value.to_sample::<f32>())
                     .sum::<f32>()
                     / channels as f32;
-                peak = peak.max(sample.abs());
                 data.mono.push(sample);
             }
-            level.store(peak.to_bits(), Ordering::Relaxed);
         },
         move |error| {
             if let Ok(mut data) = errors.lock() {
@@ -250,7 +228,7 @@ fn listen_live(
     let frame_samples = rate as usize * FRAME / WAV_RATE as usize;
     let mut buffer = Vec::new();
     let mut detector = TurnDetector::default();
-    let mut vad = earshot::Detector::default();
+    let mut vad = crate::live_voice::SpeechVad::new()?;
     let mut was_muted = false;
     while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_millis(12)) {
         {
@@ -265,7 +243,7 @@ fn listen_live(
         if muted {
             if !was_muted {
                 detector = TurnDetector::default();
-                vad = earshot::Detector::default();
+                vad.reset();
             }
             was_muted = true;
             buffer.clear();
@@ -276,7 +254,7 @@ fn listen_live(
         for frame in buffer[..consumed].chunks_exact(frame_samples) {
             let pcm = resample(frame, FRAME);
             let pcm: [i16; FRAME] = pcm.try_into().expect("fixed frame size");
-            let score = vad.predict_i16(&pcm);
+            let score = vad.predict(&pcm);
             match detector.push(pcm, score) {
                 Some(TurnEvent::Start) => {
                     events(LiveMicEvent::Start);

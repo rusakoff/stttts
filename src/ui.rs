@@ -1,18 +1,23 @@
+mod icons;
+
+use self::icons::*;
 use crate::profiles::ProfileId;
 use crate::speech::Voice;
 use rune::{
-    Color, Cx, El, Key, KeyEvent, PopupItem, PopupMenu, ScrollSpec, TextEdit, TextStyle, Tx, col,
-    el, row, secret_input, spacer, text, text_input,
+    Color, Cx, El, Icon, Key, KeyEvent, PopupItem, PopupMenu, ScrollSpec, TextEdit, TextStyle, Tx,
+    col, el, icon, row, secret_input, spacer, text, text_input,
 };
 
-use crate::app::{Editor, LivePhase, Recording, Section, State};
+use crate::app::{Editor, LivePhase, MODELS_INSTALLED, Recording, Section, State};
 use crate::engine::{Install, voice};
 use crate::go::Role;
 use crate::settings::{
-    Intonation, KeySource, KokoroRuVoice, OpenVoiceSource, PitchRange,
-    QWEN_SUPPORTED, QwenSize, RvcEq, RvcSource, RvcTuning, Settings, SileroVersion,
-    SileroVoice, TinyVocaRuVoice, TtsEngine, XVibeVoice, ZONOS_SUPPORTED,
+    Intonation, KeySource, KokoroRuVoice, OpenVoiceSource, PitchRange, QWEN_SUPPORTED, QwenSize,
+    RvcEq, RvcSource, RvcTuning, Settings, SileroVersion, SileroVoice, TinyVocaRuVoice, TtsEngine,
+    XVibeVoice, ZONOS_SUPPORTED,
 };
+
+const CONTENT_WIDTH: f32 = 776.0;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -20,12 +25,15 @@ struct Palette {
     bg: Color,
     field: Color,
     bubble: Color,
+    hover: Color,
     ink: Color,
     muted: Color,
     border: Color,
     accent: Color,
+    accent_bg: Color,
     on_accent: Color,
     error: Color,
+    ready: Color,
 }
 
 impl Palette {
@@ -33,29 +41,35 @@ impl Palette {
         let c = Color::srgb;
         if dark {
             Self {
-                chrome: c(0x1c2320),
-                bg: c(0x202825),
-                field: c(0x27342e),
-                bubble: c(0x304c40),
-                ink: c(0xebf4ef),
-                muted: c(0xb1c4ba),
-                border: c(0x3e5449),
-                accent: c(0x9bd3ba),
-                on_accent: c(0x183a2e),
-                error: c(0xffa496),
+                chrome: c(0x1b1a19),
+                bg: c(0x201f1d),
+                field: c(0x272623),
+                bubble: c(0x302d29),
+                hover: c(0x393531),
+                ink: c(0xf5f0e9),
+                muted: c(0xaba39a),
+                border: c(0x3e3a34),
+                accent: c(0xe69776),
+                accent_bg: c(0x432d24),
+                on_accent: c(0x221610),
+                error: c(0xf0a09b),
+                ready: c(0x93bd96),
             }
         } else {
             Self {
-                chrome: c(0xecf1ee),
-                bg: c(0xfafcfb),
-                field: c(0xf0f6f2),
-                bubble: c(0xdcece4),
-                ink: c(0x172b24),
-                muted: c(0x52665c),
-                border: c(0xd2e0d7),
-                accent: c(0x285e4e),
+                chrome: c(0xf1efeb),
+                bg: c(0xfaf9f6),
+                field: c(0xfffefa),
+                bubble: c(0xede9e2),
+                hover: c(0xe6e1d9),
+                ink: c(0x25231f),
+                muted: c(0x655f57),
+                border: c(0xdbd6ce),
+                accent: c(0xa4422b),
+                accent_bg: c(0xf3e3da),
                 on_accent: c(0xffffff),
-                error: c(0x9c3932),
+                error: c(0x9f302a),
+                ready: c(0x397348),
             }
         }
     }
@@ -63,8 +77,37 @@ impl Palette {
 
 fn label(value: impl Into<String>, size: f32, weight: f32, color: Color) -> El {
     text(value.into())
-        .font(TextStyle::new(size, weight).lh(size * 1.48))
+        .font(TextStyle::new(size, weight).lh(size * 1.4))
         .color(color)
+}
+
+fn glyph(symbol: &'static Icon, size: f32, color: Color) -> El {
+    icon(symbol, size).color(color)
+}
+
+fn button_frame(
+    p: Palette,
+    key: impl Into<String>,
+    title: &str,
+    enabled: bool,
+    primary: bool,
+) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .label(title)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .h(34.0)
+        .center_y()
+        .radius(7.0)
+        .opacity(if enabled { 1.0 } else { 0.53 })
+        .fill(if primary && enabled {
+            p.accent
+        } else {
+            p.bubble
+        })
+        .hover_fill(if primary { p.accent } else { p.hover })
 }
 
 fn button(
@@ -76,21 +119,9 @@ fn button(
     run: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let title = title.into();
-    el().key(key.into())
-        .role("button")
-        .label(title.clone())
-        .focusable(enabled)
-        .disabled(!enabled)
-        .h(32.0)
+    button_frame(p, key, &title, enabled, primary)
         .px(11.0)
         .center()
-        .radius(9.0)
-        .fill(if primary && enabled {
-            p.accent
-        } else {
-            p.field
-        })
-        .opacity(if enabled { 1.0 } else { 0.48 })
         .child(label(
             title,
             12.5,
@@ -104,76 +135,101 @@ fn button(
         .on_press(run)
 }
 
+fn icon_button(
+    p: Palette,
+    key: impl Into<String>,
+    title: &str,
+    symbol: &'static Icon,
+    enabled: bool,
+    primary: bool,
+    run: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let b = button_frame(p, key, title, enabled, primary)
+        .help(title)
+        .size(31.0, 31.0)
+        .center()
+        .child(glyph(
+            symbol,
+            17.0,
+            if primary && enabled {
+                p.on_accent
+            } else {
+                p.muted
+            },
+        ))
+        .on_press(run);
+    if primary {
+        b
+    } else {
+        b.fill(Color::TRANSPARENT)
+    }
+}
+
+fn readiness_dot(p: Palette, ready: bool) -> El {
+    el().size(6.0, 6.0)
+        .radius(3.0)
+        .absolute(23.0, 4.0)
+        .fill(if ready { p.ready } else { p.accent })
+}
+
 fn line(p: Palette) -> El {
     el().w_full().h(1.0).fill(p.border)
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = Palette::new(cx.system_dark());
-    let mut tabs = row().center_y().gap(6.0);
-    for (index, chat) in s.chats.iter().enumerate() {
-        let id = chat.id;
-        let active = index == s.active;
-        let title = chat.title();
-        let select = el()
-            .key(format!("select-{id}"))
-            .role("button")
-            .label(title.clone())
-            .disabled(s.busy())
-            .focusable(!s.busy())
-            .h(30.0)
-            .shrink()
-            .px(10.0)
-            .center()
-            .child(label(title, 12.0, if active { 620.0 } else { 450.0 }, p.ink).truncate())
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.select_chat(id);
-                tx.scroll_to_bottom_instant("messages");
-            });
-        let close = el()
-            .key(format!("close-{id}"))
-            .role("button")
-            .label("Закрыть вкладку")
-            .disabled(s.busy())
-            .focusable(!s.busy())
-            .size(24.0, 26.0)
-            .center()
-            .child(label("×", 15.0, 500.0, p.muted))
-            .on_press(move |s: &mut State| s.close_chat(id));
-        tabs = tabs.child(
-            row()
-                .key(format!("tab-{id}"))
-                .center_y()
-                .radius(8.0)
-                .max_w(190.0)
-                .fill(if active { p.bg } else { p.chrome })
-                .child(select)
-                .child(close),
-        );
+    let compact = cx.window_width() < 740.0;
+    let in_settings = s.editor.is_some();
+    let navigation = if compact || in_settings {
+        None
+    } else {
+        Some(sidebar(s, p))
+    };
+    let body = if let Some(editor) = &s.editor {
+        settings(s, editor, p)
+    } else {
+        conversation(s, p, compact)
+    };
+    let mut workspace = row().w_full().h(0.0).grow(1.0).shrink();
+    if let Some(sidebar) = navigation {
+        workspace = workspace
+            .child(sidebar)
+            .child(el().w(1.0).h_full().fill(p.border));
     }
-
-    let tabbar = row()
-        .key("tabbar")
+    workspace = workspace.child(body);
+    let mut root = col()
+        .key("app")
         .w_full()
-        .h(44.0)
-        .px(14.0)
-        .gap(8.0)
+        .h_full()
+        .fill(p.bg)
+        .child(titlebar(s, p, compact))
+        .child(line(p));
+    if compact && !in_settings {
+        root = root.child(compact_tabs(s, p)).child(line(p));
+    }
+    root.child(workspace)
+}
+
+fn titlebar(s: &State, p: Palette, compact: bool) -> El {
+    let in_settings = s.editor.is_some();
+    let mut bar = row()
+        .key("titlebar")
+        .w_full()
+        .h(49.0)
+        .px(16.0)
         .center_y()
+        .gap(9.0)
         .fill(p.chrome)
-        .child(el().w(if cfg!(target_os = "macos") { 62.0 } else { 0.0 }))
-        .child(
-            row()
-                .key("chat-tabs")
-                .center_y()
-                .grow(1.0)
-                .shrink()
-                .scroll_x()
-                .child(tabs),
-        )
-        .child(button(
+        .child(el().w(if cfg!(target_os = "macos") { 59.0 } else { 0.0 }))
+        .child(glyph(&WAVE, 19.0, p.accent))
+        .child(label("Эфир", 16.0, 620.0, p.ink))
+        .child(spacer().grow(1.0));
+    if !in_settings && compact {
+        bar = bar.child(icon_button(
             p,
             "new-chat",
-            "+ Чат",
+            "Новый разговор",
+            &PLUS,
             !s.busy(),
             false,
             |s, tx| {
@@ -181,86 +237,178 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 tx.focus("composer", false);
             },
         ));
-
-    let header = row()
-        .key("header")
-        .w_full()
-        .h(49.0)
-        .px(18.0)
-        .gap(8.0)
-        .center_y()
-        .child(label("Эфир", 16.0, 720.0, p.ink));
-    let header = if s.settings.topic.is_empty() {
-        header
-    } else {
-        header.child(
-            label(&s.settings.topic, 12.0, 450.0, p.muted)
-                .max_w(270.0)
-                .truncate(),
-        )
-    };
-    let header = header
-        .child(spacer().grow(1.0))
-        .child(button(p, "search", "Поиск", true, false, |s, tx| {
-            s.palette = true;
-            s.editor = None;
-            s.search.clear();
-            tx.focus("search-field", false);
-        }))
-        .child({
-            let enabled = s.live.is_none() && matches!(s.recording, Recording::Idle);
-            el().key("open-settings")
-                .role("button")
-                .label("Настройки")
-                .focusable(enabled)
-                .disabled(!enabled)
-                .size(32.0, 32.0)
-                .radius(9.0)
-                .fill(p.field)
-                .opacity(if enabled { 1.0 } else { 0.48 })
-                .center()
-                .child(label("⚙", 18.0, 500.0, p.ink))
-                .on_press(|s: &mut State| s.open_settings(Section::Connection))
-        });
-
-    let body = if let Some(editor) = &s.editor {
-        settings(s, editor, p)
-    } else if s.palette {
-        search(s, p)
-    } else {
-        conversation(s, p)
-    };
-    col()
-        .key("app")
-        .w_full()
-        .h_full()
-        .fill(p.bg)
-        .child(tabbar)
-        .child(header)
-        .child(line(p))
-        .child(body)
+    }
+    if !in_settings {
+        bar = bar.child(icon_button(
+            p,
+            "open-settings",
+            "Настройки",
+            &SETTINGS,
+            s.live.is_none() && matches!(s.recording, Recording::Idle),
+            false,
+            |s, _| s.open_settings(Section::Connection),
+        ));
+    }
+    bar
 }
 
-fn conversation(s: &State, p: Palette) -> El {
-    let mut messages = col().w_full().max_w(780.0).padding(24.0).gap(23.0);
+fn new_chat_button(s: &State, p: Palette) -> El {
+    button_frame(p, "new-chat", "Новый разговор", !s.busy(), false)
+        .w_full()
+        .px(10.0)
+        .gap(7.0)
+        .child(glyph(&PLUS, 17.0, p.accent))
+        .child(label("Новый разговор", 13.0, 560.0, p.ink))
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.new_chat();
+            tx.focus("composer", false);
+        })
+}
+
+fn chat_tab(s: &State, p: Palette, index: usize, compact: bool) -> El {
+    let chat = &s.chats[index];
+    let id = chat.id;
+    let active = index == s.active;
+    let title = chat.title();
+    let mut select = row()
+        .key(format!("select-{id}"))
+        .role("button")
+        .label(title.clone())
+        .help_when_truncated(title.clone())
+        .disabled(s.busy())
+        .focusable(!s.busy())
+        .h(34.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .px(8.0)
+        .gap(7.0)
+        .center_y()
+        .radius(6.0)
+        .hover_fill(p.hover)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.chat().id != id {
+                s.select_chat(id);
+                tx.scroll_to_bottom_instant("messages");
+            }
+        });
+    if !compact {
+        select = select.child(glyph(&CHAT, 15.0, if active { p.accent } else { p.muted }));
+    }
+    let item = row()
+        .key(format!("tab-{id}"))
+        .center_y()
+        .radius(7.0)
+        .fill(if active { p.bubble } else { p.chrome })
+        .child(
+            select.child(
+                label(title, 12.5, if active { 560.0 } else { 440.0 }, p.ink)
+                    .shrink()
+                    .truncate(),
+            ),
+        )
+        .child(
+            icon_button(
+                p,
+                format!("close-{id}"),
+                "Закрыть разговор",
+                &CLOSE,
+                !s.busy(),
+                false,
+                move |s, tx| {
+                    let active = s.chat().id;
+                    s.close_chat(id);
+                    if s.chat().id != active {
+                        tx.scroll_to_bottom_instant("messages");
+                    }
+                },
+            )
+            .size(27.0, 28.0),
+        );
+    if compact {
+        item.max_w(178.0)
+    } else {
+        item.w_full()
+    }
+}
+
+fn sidebar(s: &State, p: Palette) -> El {
+    let tabs = col()
+        .w_full()
+        .gap(2.0)
+        .children((0..s.chats.len()).map(|index| chat_tab(s, p, index, false)));
+    col()
+        .key("sidebar")
+        .w(202.0)
+        .h_full()
+        .padding(12.0)
+        .gap(18.0)
+        .fill(p.chrome)
+        .child(new_chat_button(s, p))
+        .child(
+            col()
+                .w_full()
+                .h(0.0)
+                .grow(1.0)
+                .shrink()
+                .gap(7.0)
+                .child(label("Разговоры", 11.5, 550.0, p.muted).px(8.0))
+                .child(
+                    col()
+                        .key("chat-tabs")
+                        .w_full()
+                        .h(0.0)
+                        .grow(1.0)
+                        .shrink()
+                        .scroll(ScrollSpec::default())
+                        .child(tabs),
+                ),
+        )
+}
+
+fn compact_tabs(s: &State, p: Palette) -> El {
+    row()
+        .key("chat-tabs")
+        .w_full()
+        .h(42.0)
+        .px(10.0)
+        .center_y()
+        .fill(p.chrome)
+        .scroll_x()
+        .child(
+            row()
+                .gap(4.0)
+                .children((0..s.chats.len()).map(|index| chat_tab(s, p, index, true))),
+        )
+}
+
+fn conversation(s: &State, p: Palette, compact: bool) -> El {
+    let inset = if compact { 18.0 } else { 30.0 };
+    let mut messages = col()
+        .w_full()
+        .max_w(CONTENT_WIDTH)
+        .px(inset)
+        .pt(26.0)
+        .pb(20.0)
+        .gap(24.0);
     let comparison = voice(s.composer_sound());
-    for (i, message) in s.chat().messages.iter().enumerate() {
+    let history = &s.chat().messages;
+    for (i, message) in history.iter().enumerate() {
         messages = messages.child(message_row(
             s,
             p,
-            &format!("message-{i}"),
+            i,
             message.role,
             &message.content,
-            Some((i, comparison)),
+            Some(comparison),
         ));
     }
     if let Some(reply) = &s.reply {
-        let display = reply.display_text();
         messages = messages
             .child(message_row(
                 s,
                 p,
-                "pending-user",
+                history.len(),
                 Role::User,
                 &reply.content,
                 None,
@@ -268,186 +416,336 @@ fn conversation(s: &State, p: Palette) -> El {
             .child(message_row(
                 s,
                 p,
-                "pending-assistant",
+                history.len() + 1,
                 Role::Assistant,
-                if display.trim().is_empty() {
-                    "Модель готовит ответ…"
-                } else {
-                    &display
-                },
+                &reply.display_text(),
                 None,
             ));
     }
-    let empty = s.chat().messages.is_empty() && s.reply.is_none();
-    let history = if empty {
-        col()
-            .key("messages")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .padding(24.0)
-            .child(
-                label(
-                    "Напишите сообщение или запишите голосовую реплику.",
-                    14.0,
-                    450.0,
-                    p.muted,
-                )
-                .wrap(),
-            )
+    let empty = history.is_empty() && s.reply.is_none();
+    let mut viewport = col()
+        .key("messages")
+        .w_full()
+        .h_full()
+        .items_center()
+        .scroll(ScrollSpec::stick_bottom())
+        .on_scroll_tail_gap_if(48.0, |s: &mut State, far| {
+            let changed = s.chat().away_from_latest != far;
+            s.chat_mut().away_from_latest = far;
+            changed
+        });
+    if empty {
+        viewport = viewport.justify_center().child(empty_chat(p));
     } else {
-        col()
-            .key("messages")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .items_center()
-            .scroll(ScrollSpec { stick_bottom: true })
-            .child(messages)
-    };
+        viewport = viewport.child(messages);
+    }
+    let mut transcript = col()
+        .key("transcript")
+        .w_full()
+        .h(0.0)
+        .grow(1.0)
+        .shrink()
+        .child(viewport);
+    if s.chat().away_from_latest && !empty {
+        transcript = transcript.child(
+            icon_button(
+                p,
+                "jump-latest",
+                "К последнему сообщению",
+                &DOWN,
+                true,
+                false,
+                |_, tx| {
+                    tx.scroll_to_bottom_instant("messages");
+                },
+            )
+            .pin(None, None, Some(inset), Some(8.0))
+            .size(34.0, 34.0)
+            .fill(p.field)
+            .border(1.0, p.border),
+        );
+    }
 
-    let draft = text_input(&s.chat().draft, TextStyle::new(15.0, 400.0).lh(23.0))
+    col()
+        .key("conversation")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .items_center()
+        .child(conversation_header(s, p, inset))
+        .child(line(p))
+        .child(transcript)
+        .child(composer(s, p, inset))
+}
+
+fn empty_chat(p: Palette) -> El {
+    col()
+        .w_full()
+        .max_w(CONTENT_WIDTH)
+        .px(18.0)
+        .gap(11.0)
+        .items_center()
+        .child(
+            el().size(52.0, 52.0)
+                .radius(15.0)
+                .fill(p.accent_bg)
+                .center()
+                .child(glyph(&WAVE, 28.0, p.accent)),
+        )
+        .child(
+            text("Начните разговор")
+                .font(TextStyle::new(29.0, 560.0).lh(37.0).tracking(-0.9))
+                .color(p.ink),
+        )
+        .child(
+            label(
+                "Напишите сообщение или включите микрофон.",
+                14.0,
+                430.0,
+                p.muted,
+            )
+            .wrap(),
+        )
+}
+
+fn conversation_header(s: &State, p: Palette, inset: f32) -> El {
+    let connected = !s.loading_key && s.key_source != KeySource::Missing;
+    let voice_ready = s.current_voice_ready();
+    let topic = s.settings.topic.trim();
+    let title = if topic.is_empty() {
+        s.chat().title()
+    } else {
+        topic.to_owned()
+    };
+    row()
+        .key("conversation-header")
+        .w_full()
+        .h(46.0)
+        .px(inset)
+        .gap(4.0)
+        .center_y()
+        .child(
+            label(title, 14.0, 580.0, p.ink)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            icon_button(
+                p,
+                "connection-status",
+                if s.loading_key {
+                    "Проверка ключа OpenCode Go"
+                } else if connected {
+                    "Ключ OpenCode Go настроен"
+                } else {
+                    "Добавить ключ OpenCode Go"
+                },
+                if s.loading_key { &CLOCK } else { &KEY },
+                !s.busy(),
+                false,
+                |s, _| s.open_settings(Section::Connection),
+            )
+            .child(readiness_dot(p, connected)),
+        )
+        .child(
+            icon_button(
+                p,
+                "recognition-status",
+                if s.gigaam_ready {
+                    "Распознавание · GigaAM готов"
+                } else {
+                    "Распознавание · установить GigaAM"
+                },
+                &MIC,
+                !s.busy(),
+                false,
+                |s, _| s.open_settings(Section::Models),
+            )
+            .child(readiness_dot(p, s.gigaam_ready)),
+        )
+        .child(
+            icon_button(
+                p,
+                "voice-status",
+                if voice_ready {
+                    "Озвучка · выбранный голос готов"
+                } else {
+                    "Озвучка · требуется установка модели или голос"
+                },
+                &SOUND,
+                !s.busy(),
+                false,
+                |s, _| s.open_settings(Section::Voice),
+            )
+            .child(readiness_dot(p, voice_ready)),
+        )
+}
+
+fn composer(s: &State, p: Palette, inset: f32) -> El {
+    let recording = matches!(s.recording, Recording::Active { .. });
+    let live = s.live.is_some();
+    let playing = s.playing();
+    let draft = text_input(&s.chat().draft, TextStyle::new(15.0, 400.0).lh(22.0))
         .key("composer")
         .label("Сообщение")
         .placeholder("Напишите сообщение…", p.muted)
         .color(p.ink)
         .w_full()
-        .h(58.0)
-        .padding(3.0)
+        .min_h(72.0)
+        .wrap_anywhere()
+        .reveal_caret_on_focus(true)
+        .px(12.0)
+        .py(7.0)
         .disabled(!s.can_edit())
         .on_edit(|s: &mut State| &mut s.chat_mut().draft)
         .on_submit(State::send);
-    let live_label = if s.live.is_some() {
-        "Завершить разговор"
-    } else {
-        "Живой разговор"
-    };
-    let mic_label = if matches!(s.recording, Recording::Active { .. }) {
-        "Стоп"
-    } else {
-        "Микрофон"
-    };
-    let record_enabled =
-        s.gigaam_ready && (s.can_edit() || matches!(s.recording, Recording::Active { .. }));
+    let draft_viewport = col()
+        .key("composer-scroll")
+        .w_full()
+        .h(72.0)
+        .scroll(ScrollSpec::default())
+        .scroll_margin(5.0)
+        .child(draft);
     let toolbar = row()
         .w_full()
+        .h(40.0)
         .center_y()
-        .gap(7.0)
-        .child(button(
-            p,
-            "live-chat",
-            live_label,
-            s.can_live(),
-            s.live.is_some(),
-            |s, _| s.toggle_live(),
-        ))
-        .child(spacer().grow(1.0))
-        .child(button(
+        .gap(3.0)
+        .px(7.0)
+        .child(icon_button(
             p,
             "record",
-            mic_label,
-            record_enabled,
-            false,
+            if recording {
+                "Завершить запись"
+            } else if s.gigaam_ready {
+                "Записать реплику"
+            } else {
+                "Запись · требуется GigaAM"
+            },
+            if recording { &STOP } else { &MIC },
+            s.gigaam_ready && (s.can_edit() || recording),
+            recording,
             |s, _| s.toggle_record(),
         ))
-        .child({
-            let enabled = s.can_send();
-            el().key("send")
-                .role("button")
-                .label("Отправить сообщение")
-                .focusable(enabled)
-                .disabled(!enabled)
-                .size(32.0, 32.0)
-                .radius(16.0)
-                .fill(if enabled { p.accent } else { p.border })
-                .center()
-                .child(label(
-                    "↑",
-                    17.0,
-                    630.0,
-                    if enabled { p.on_accent } else { p.muted },
-                ))
-                .on_press(State::send)
-        });
+        .child(icon_button(
+            p,
+            "live-chat",
+            if live {
+                "Завершить живой разговор"
+            } else if s.can_live() {
+                "Начать живой разговор"
+            } else {
+                "Живой разговор · проверьте готовность моделей и подключения"
+            },
+            if live { &STOP } else { &LISTEN },
+            s.can_live(),
+            live,
+            |s, _| s.toggle_live(),
+        ))
+        .child(icon_button(
+            p,
+            "stop-audio",
+            if playing {
+                "Остановить звук"
+            } else {
+                "Звук сейчас не воспроизводится"
+            },
+            if playing { &STOP } else { &MUTE },
+            playing,
+            false,
+            |s, _| s.stop_playback(),
+        ))
+        .child(composer_status(s, p))
+        .child(
+            icon_button(
+                p,
+                "send",
+                if !s.loading_key && s.key_source == KeySource::Missing {
+                    "Для отправки добавьте ключ OpenCode Go"
+                } else {
+                    "Отправить сообщение · Enter"
+                },
+                &SEND,
+                s.can_send(),
+                true,
+                State::send,
+            )
+            .size(33.0, 33.0),
+        );
 
-    let status = s.status();
-    let mut composer = col()
+    col()
         .key("composer-area")
         .w_full()
-        .max_w(780.0)
-        .px(24.0)
-        .pb(18.0)
-        .gap(7.0);
-    if !s.notice.is_empty() {
-        composer = composer.child(label(&s.notice, 12.0, 500.0, p.error).wrap());
-    }
-    if !status.is_empty() || s.playing() || !s.gigaam_ready {
-        let mut row = row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(label(status, 12.0, 480.0, p.muted).wrap().grow(1.0));
-        if matches!(s.recording, Recording::Active { .. }) {
-            let meter = col().w(80.0).h(5.0).radius(3.0).fill(p.border).child(
-                col()
-                    .w(80.0 * s.record_level().clamp(0.0, 1.0))
-                    .h(5.0)
-                    .radius(3.0)
-                    .fill(p.ink),
-            );
-            row = row.child(meter);
-        }
-        if s.playing() {
-            row = row.child(button(
-                p,
-                "stop-audio",
-                "Остановить звук",
-                true,
-                false,
-                |s, _| s.stop_playback(),
-            ));
-        }
-        if !s.gigaam_ready && s.installing.is_none() {
-            row = row.child(button(
-                p,
-                "install-models",
-                "Установить модели",
-                true,
-                false,
-                |s, _| s.open_settings(Section::Voice),
-            ));
-        }
-        composer = composer.child(row);
-    }
-    composer = composer.child(
-        col()
-            .w_full()
-            .gap(6.0)
-            .padding(11.0)
-            .radius(17.0)
-            .fill(p.field)
-            .border(1.0, p.border)
-            .child(draft)
-            .child(composer_choices(s, p))
-            .child(toolbar),
-    );
-    if s.key_source == KeySource::Missing && !s.loading_key {
-        composer = composer.child(button(
-            p,
-            "add-key",
-            "Добавить ключ OpenCode Go",
-            true,
-            false,
-            |s, _| s.open_settings(Section::Connection),
-        ));
-    }
-    col()
-        .w_full()
+        .max_w(CONTENT_WIDTH)
+        .px(inset)
+        .pt(8.0)
+        .pb(14.0)
+        .gap(7.0)
+        .child(
+            col()
+                .w_full()
+                .pt(3.0)
+                .pb(3.0)
+                .radius(13.0)
+                .fill(p.field)
+                .border(1.0, p.border)
+                .child(draft_viewport)
+                .child(toolbar),
+        )
+        .child(composer_choices(s, p))
+}
+
+fn composer_status(s: &State, p: Palette) -> El {
+    let status = s.status();
+    let (symbol, tint, caption) = if s.notice == MODELS_INSTALLED {
+        (&CHECK, p.ready, s.notice.as_str())
+    } else if !s.notice.is_empty() {
+        (&ALERT, p.error, s.notice.as_str())
+    } else {
+        let (symbol, tint) = match s.recording {
+            Recording::Active { .. } => (&DOT, p.error),
+            Recording::Starting | Recording::Recognizing => (&CLOCK, p.accent),
+            Recording::Idle if s.installing.is_some() => (&DOWNLOAD, p.accent),
+            Recording::Idle if s.is_speaking() => (&SOUND, p.accent),
+            Recording::Idle if s.reply.is_some() || s.playing() || s.fetching_models => {
+                (&CLOCK, p.accent)
+            }
+            Recording::Idle
+                if s.live
+                    .as_ref()
+                    .is_some_and(|live| live.phase != LivePhase::Active || live.pending > 0) =>
+            {
+                (&CLOCK, p.accent)
+            }
+            Recording::Idle if s.live.is_some() => (&WAVE, p.accent),
+            Recording::Idle => return spacer().grow(1.0),
+        };
+        let caption = if !status.is_empty() {
+            status.as_str()
+        } else if s.reply.is_some() {
+            "Готовим ответ…"
+        } else {
+            "Загружаем список моделей…"
+        };
+        (symbol, tint, caption)
+    };
+    row()
+        .key("composer-status")
+        .role("status")
+        .label(caption)
+        .help(caption)
+        .h(28.0)
         .grow(1.0)
         .shrink()
-        .items_center()
-        .child(history)
-        .child(composer)
+        .min_w(0.0)
+        .px(5.0)
+        .center_y()
+        .gap(5.0)
+        .child(glyph(symbol, 15.0, tint))
+        .child(label(caption, 11.5, 480.0, tint).shrink().truncate())
 }
 
 fn picker_button(
@@ -457,22 +755,31 @@ fn picker_button(
     enabled: bool,
     open: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(title.clone())
-        .focusable(enabled)
-        .disabled(!enabled)
-        .opacity(if enabled { 1.0 } else { 0.48 })
-        .max_w(240.0)
-        .h(28.0)
-        .px(9.0)
+    let (symbol, name) = match key {
+        "composer-model" => (&BOX, "Модель чата"),
+        "composer-tts" => (&WAVE, "Синтез речи"),
+        _ => (&SOUND, "Голос"),
+    };
+    let description = format!("{name} · {title}");
+    button_frame(p, key, &description, enabled, false)
+        .help(description)
+        .w(0.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(32.0)
+        .px(8.0)
         .gap(6.0)
-        .center_y()
-        .radius(7.0)
-        .fill(p.chrome)
-        .child(label(title, 12.0, 550.0, p.ink).shrink().truncate())
-        .child(label("⌄", 12.0, 550.0, p.muted))
+        .fill(Color::TRANSPARENT)
+        .child(glyph(symbol, 15.0, p.muted))
+        .child(
+            label(title, 12.0, 500.0, p.ink)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(glyph(&CHEVRON, 12.0, p.muted))
         .on_press(open)
 }
 
@@ -494,7 +801,7 @@ fn picker<T: Clone + PartialEq + 'static>(
     for (index, (id, name)) in choices.iter().enumerate() {
         let checked = id == &current;
         if checked {
-            value = format!("{title} · {name}");
+            value = name.clone();
         }
         menu = menu.item(PopupItem::new(index.to_string(), name).checked(checked));
     }
@@ -524,7 +831,7 @@ fn composer_choices(s: &State, p: Palette) -> El {
         let title = if s.fetching_models {
             "Загружаем модели…".into()
         } else {
-            format!("Чат · {}", s.settings.model)
+            s.settings.model.clone()
         };
         picker_button(
             p,
@@ -532,7 +839,11 @@ fn composer_choices(s: &State, p: Palette) -> El {
             title,
             enabled && !s.fetching_models,
             |s, _| {
-                s.fetch_models();
+                if s.key_source == KeySource::Missing && !s.loading_key {
+                    s.open_settings(Section::Connection);
+                } else {
+                    s.fetch_models();
+                }
             },
         )
     } else {
@@ -551,7 +862,7 @@ fn composer_choices(s: &State, p: Palette) -> El {
             current.clone(),
             extra.into_iter().chain(choices),
             |s, model| {
-                if s.can_edit() && s.editor.is_none() && !s.palette {
+                if s.can_edit() && s.editor.is_none() {
                     s.settings.model = model.trim_start_matches("opencode-go/").to_owned();
                 }
             },
@@ -598,49 +909,109 @@ fn composer_choices(s: &State, p: Palette) -> El {
             });
         },
     );
-    let mut controls = row()
+    let install = s.composer_sound_install();
+    let chosen_voice = voice(values);
+    let voice_ready = s.voice_ready(chosen_voice);
+    let voice_options = icon_button(
+        p,
+        "composer-voice-options",
+        "Параметры голоса",
+        &SETTINGS,
+        enabled,
+        false,
+        move |s, tx| {
+            if let Voice::OpenVoice {
+                source, intonation, ..
+            } = chosen_voice
+            {
+                let mut menu = PopupMenu::new();
+                for (i, (choice, name)) in OPENVOICE_SOURCES.into_iter().enumerate() {
+                    menu = menu.item(
+                        PopupItem::new(format!("source-{i}"), format!("Диктор · {name}"))
+                            .checked(choice == source),
+                    );
+                }
+                for (i, (choice, name)) in INTONATIONS.into_iter().enumerate() {
+                    menu = menu.item(
+                        PopupItem::new(format!("intonation-{i}"), format!("Интонация · {name}"))
+                            .checked(choice == intonation),
+                    );
+                }
+                tx.popup_menu(
+                    menu,
+                    "composer-voice-options",
+                    |s: &mut State, picked, _| {
+                        let Some((kind, index)) =
+                            picked.as_deref().and_then(|id| id.split_once('-'))
+                        else {
+                            return;
+                        };
+                        let Ok(index) = index.parse::<usize>() else {
+                            return;
+                        };
+                        match kind {
+                            "source" => {
+                                if let Some((choice, _)) = OPENVOICE_SOURCES.get(index) {
+                                    s.select_composer_sound(|v| v.openvoice_source = *choice);
+                                }
+                            }
+                            "intonation" => {
+                                if let Some((choice, _)) = INTONATIONS.get(index) {
+                                    s.select_composer_sound(|v| v.openvoice_intonation = *choice);
+                                }
+                            }
+                            _ => (),
+                        }
+                    },
+                );
+            } else {
+                s.open_settings(Section::Voice);
+            }
+        },
+    );
+    let model_status = icon_button(
+        p,
+        "install-comparison",
+        if voice_ready {
+            "Выбранный голос готов"
+        } else if s.installing.is_some() {
+            "Устанавливаем модель…"
+        } else if install.is_some() {
+            "Установить выбранную модель"
+        } else {
+            "Открыть настройки голоса"
+        },
+        if voice_ready {
+            &CHECK
+        } else if s.installing.is_some() {
+            &CLOCK
+        } else {
+            &DOWNLOAD
+        },
+        enabled && !voice_ready && s.installing.is_none(),
+        false,
+        move |s, _| {
+            if let Some(kind) = install {
+                s.install(kind);
+            } else {
+                s.open_settings(Section::Voice);
+            }
+        },
+    );
+
+    row()
+        .key("composer-models")
         .w_full()
-        .flex_wrap()
+        .h(33.0)
         .center_y()
-        .gap(5.0)
+        .gap(3.0)
         .child(chat_model)
+        .child(el().w(1.0).h(15.0).fill(p.border))
         .child(tts)
-        .child(comparison_voice_picker(s, p));
-    if let Voice::OpenVoice {
-        source, intonation, ..
-    } = voice(values)
-    {
-        controls = controls
-            .child(picker(
-                p,
-                "composer-openvoice-source",
-                "Диктор",
-                enabled,
-                source,
-                OPENVOICE_SOURCES,
-                |s, source| s.select_composer_sound(|v| v.openvoice_source = source),
-            ))
-            .child(picker(
-                p,
-                "composer-openvoice-intonation",
-                "Интонация",
-                enabled,
-                intonation,
-                INTONATIONS,
-                |s, style| s.select_composer_sound(|v| v.openvoice_intonation = style),
-            ));
-    }
-    if let Some(kind) = s.composer_sound_install() {
-        controls = controls.child(button(
-            p,
-            "install-comparison",
-            "Установить для прослушивания",
-            enabled && s.installing.is_none(),
-            false,
-            move |s, _| s.install(kind),
-        ));
-    }
-    controls
+        .child(el().w(1.0).h(15.0).fill(p.border))
+        .child(comparison_voice_picker(s, p))
+        .child(voice_options)
+        .child(model_status)
 }
 
 fn voice_picker<T: Copy + PartialEq + 'static>(
@@ -739,76 +1110,133 @@ fn comparison_voice_picker(s: &State, p: Palette) -> El {
         TtsEngine::Vosk => voice_picker(s, p, values.voice, VOSK_SPEAKERS, |v, speaker| {
             v.voice = speaker
         }),
-        TtsEngine::Piper => label("Голос · Ирина", 12.0, 550.0, p.muted).px(9.0),
+        TtsEngine::Piper => row()
+            .key("composer-voice")
+            .w(0.0)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(32.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .help("Piper TTS · Ирина")
+            .child(glyph(&SOUND, 15.0, p.muted))
+            .child(label("Ирина", 12.0, 500.0, p.ink).shrink().truncate()),
     }
 }
 
 fn message_row(
     s: &State,
     p: Palette,
-    key: &str,
+    index: usize,
     role: Role,
     content: &str,
-    replay: Option<(usize, Voice)>,
+    comparison: Option<Voice>,
 ) -> El {
+    let key = format!("message-{index}");
+    let body = label(content, 15.0, 420.0, p.ink)
+        .wrap_anywhere()
+        .selectable(true);
     if role == Role::User {
         return row().key(key).w_full().justify_end().child(
             col()
-                .max_w(560.0)
+                .max_w(490.0)
                 .shrink()
-                .padding(13.0)
-                .radius(17.0)
+                .px(14.0)
+                .py(10.0)
+                .radius(12.0)
                 .fill(p.bubble)
                 .label("Вы")
-                .child(label(content, 15.0, 400.0, p.ink).wrap()),
+                .child(body),
         );
     }
-    let mut message = col().key(key).w_full().gap(5.0).label("Эфир").child(
-        label(
-            content,
-            15.0,
-            400.0,
-            if replay.is_none() { p.muted } else { p.ink },
-        )
-        .w_full()
-        .wrap(),
-    );
-    if let Some((index, comparison)) = replay {
-        let idle = s.live.is_none() && matches!(s.recording, Recording::Idle);
+
+    let avatar = el()
+        .size(30.0, 30.0)
+        .radius(8.0)
+        .center()
+        .fill(p.accent_bg)
+        .child(glyph(&WAVE, 17.0, p.accent));
+    let idle = s.live.is_none() && matches!(s.recording, Recording::Idle);
+    let mut actions = row()
+        .key(format!("message-actions-{index}"))
+        .h(30.0)
+        .center_y()
+        .gap(2.0);
+    if let Some(comparison) = comparison {
         let default = voice(&s.settings);
-        let mut actions = row().w_full().flex_wrap().gap(6.0);
-        if s.voice_ready(default) || s.kokoro_ready {
+        for (alternate, selected, title, symbol) in [
+            (false, default, "Прослушать голосом из настроек", &PLAY),
+            (true, comparison, "Прослушать выбранным голосом", &LISTEN),
+        ] {
+            let active = s.replaying_message(index, alternate);
+            let name = voice_name(s, selected);
+            let title = if active {
+                "Остановить звук".to_owned()
+            } else {
+                format!("{title} · {name}")
+            };
             actions = actions.child(
-                button(
+                icon_button(
                     p,
-                    format!("play-{key}"),
-                    "▷ Из настроек",
-                    idle,
-                    false,
-                    move |s, _| s.replay_message(index, false),
+                    format!("replay-{index}-{alternate}"),
+                    &title,
+                    if active { &STOP } else { symbol },
+                    idle && (active || s.voice_ready(selected) || (!alternate && s.kokoro_ready)),
+                    active,
+                    move |s, _| {
+                        if s.replaying_message(index, alternate) {
+                            s.stop_playback();
+                        } else {
+                            s.replay_message(index, alternate);
+                        }
+                    },
                 )
-                .label(format!(
-                    "Прослушать голосом из настроек · {}",
-                    voice_name(s, default)
-                )),
+                .size(29.0, 29.0),
             );
         }
-        let name = voice_name(s, comparison);
-        message = message.child(
-            actions.child(
-                button(
-                    p,
-                    format!("compare-{key}"),
-                    format!("▷ {name}"),
-                    idle && s.voice_ready(comparison),
-                    false,
-                    move |s, _| s.replay_message(index, true),
-                )
-                .label(format!("Прослушать выбранным голосом · {name}")),
-            ),
+        actions = actions.child(
+            icon_button(
+                p,
+                format!("copy-{index}"),
+                "Скопировать ответ",
+                &COPY,
+                true,
+                false,
+                move |s, tx| {
+                    if let Some(message) = s.chat().messages.get(index) {
+                        tx.copy(&message.content);
+                    }
+                },
+            )
+            .size(29.0, 29.0),
+        );
+    } else {
+        actions = actions.child(
+            el().size(29.0, 29.0)
+                .center()
+                .label("Модель готовит ответ")
+                .help("Модель готовит ответ")
+                .child(glyph(&MORE, 17.0, p.accent)),
         );
     }
-    message
+    let mut message = col()
+        .w(0.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(label("Эфир", 12.5, 640.0, p.ink));
+    if !content.is_empty() {
+        message = message.child(body.w_full());
+    }
+    row()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .child(avatar)
+        .child(message.child(actions))
 }
 
 fn input(
@@ -821,17 +1249,32 @@ fn input(
 ) -> El {
     let field = text_input(value, TextStyle::new(14.0, 450.0).lh(20.0))
         .w_full()
-        .h(if multiline { 104.0 } else { 40.0 })
         .padding(9.0)
-        .fill(p.field)
-        .border(1.0, p.border)
-        .radius(8.0)
         .key(key)
         .label(description)
         .placeholder(description, p.muted)
         .color(p.ink)
         .return_inserts_newline(multiline)
         .on_edit_opt(edit);
+    let frame = col()
+        .w_full()
+        .radius(8.0)
+        .fill(p.field)
+        .border(1.0, p.border);
+    let field = if multiline {
+        frame
+            .h(104.0)
+            .scroll(ScrollSpec::default())
+            .scroll_margin(5.0)
+            .child(
+                field
+                    .min_h(102.0)
+                    .wrap_anywhere()
+                    .reveal_caret_on_focus(true),
+            )
+    } else {
+        frame.h(40.0).child(field.single_line().h_full())
+    };
     col()
         .w_full()
         .gap(5.0)
@@ -840,85 +1283,150 @@ fn input(
 }
 
 fn settings(s: &State, e: &Editor, p: Palette) -> El {
-    let mut tabs = row().key("settings-tabs").gap(7.0).w_full().center_y();
-    for (section, name) in [
-        (Section::Connection, "OpenCode Go"),
-        (Section::Chat, "Разговор"),
-        (Section::Voice, "Звук"),
-    ] {
-        tabs = tabs.child(button(
-            p,
-            name,
-            name,
-            e.sample.is_none() && e.importing.is_none(),
-            e.section == section,
-            move |s, _| {
+    let (page_key, title, content) = match e.section {
+        Section::Connection => ("connection", "Подключение", connection(s, e, p)),
+        Section::Chat => (
+            "chat-settings",
+            "Параметры разговора",
+            chat_settings(s, e, p),
+        ),
+        Section::Voice if e.tuning_open => {
+            ("rvc-tuning", "Настройка тембра", voice_settings(s, e, p))
+        }
+        Section::Voice => ("voice-settings", "Голоса", voice_settings(s, e, p)),
+        Section::Models => ("model-library", "Локальные модели", model_library(s, p)),
+    };
+    let tabs = row().key("settings-tabs").gap(5.0).center_y().children(
+        [
+            (Section::Connection, "Подключение", &KEY),
+            (Section::Chat, "Разговор", &CHAT),
+            (Section::Voice, "Голоса", &WAVE),
+            (Section::Models, "Модели", &BOX),
+        ]
+        .into_iter()
+        .map(|(section, name, symbol)| {
+            let active = section == e.section;
+            button_frame(
+                p,
+                name,
+                name,
+                e.sample.is_none() && e.importing.is_none(),
+                false,
+            )
+            .px(8.0)
+            .gap(5.0)
+            .fill(if active {
+                p.accent_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(glyph(symbol, 15.0, if active { p.accent } else { p.muted }))
+            .child(label(
+                name,
+                12.0,
+                550.0,
+                if active { p.accent } else { p.ink },
+            ))
+            .on_press(move |s: &mut State| {
                 if let Some(editor) = &mut s.editor {
                     editor.section = section;
                 }
                 s.notice.clear();
-            },
-        ));
-    }
-    let content = match e.section {
-        Section::Connection => connection(s, e, p),
-        Section::Chat => chat_settings(s, e, p),
-        Section::Voice => voice_settings(s, e, p),
-    };
-    let footer = row()
-        .gap(9.0)
-        .justify_end()
-        .child(button(
+            })
+        }),
+    );
+    let nav = row()
+        .w_full()
+        .h(48.0)
+        .max_w(CONTENT_WIDTH)
+        .px(16.0)
+        .center_y()
+        .gap(4.0)
+        .child(icon_button(
             p,
             "close-settings",
-            "Закрыть",
+            "Вернуться к разговору",
+            &BACK,
             !s.saving,
             false,
-            |s, _| s.close_settings(),
+            |s, tx| {
+                s.close_settings();
+                tx.focus("composer", false);
+            },
         ))
-        .child(button(
-            p,
-            "save-settings",
-            "Сохранить",
-            !s.saving && s.installing.is_none() && e.sample.is_none() && e.importing.is_none(),
-            true,
-            |s, _| s.save_settings(),
-        ));
-    let mut sheet = col()
+        .child(tabs);
+    let status = if s.installing.is_some() {
+        Some((&DOWNLOAD, s.progress.as_str(), p.accent))
+    } else if s.notice == MODELS_INSTALLED {
+        Some((&CHECK, s.notice.as_str(), p.ready))
+    } else if !s.notice.is_empty() {
+        Some((&ALERT, s.notice.as_str(), p.ink))
+    } else {
+        None
+    };
+    let mut footer = row()
         .w_full()
-        .max_w(720.0)
-        .gap(17.0)
-        .padding(24.0)
-        .child(label("Настройки", 22.0, 650.0, p.ink))
-        .child(tabs)
-        .child(line(p))
-        .child(content);
-    if !s.notice.is_empty() {
-        sheet = sheet.child(label(&s.notice, 13.0, 500.0, p.ink).wrap());
+        .h(54.0)
+        .max_w(CONTENT_WIDTH)
+        .px(24.0)
+        .center_y()
+        .gap(10.0);
+    if let Some((symbol, caption, tint)) = status {
+        footer = footer.child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .help(caption)
+                .child(glyph(symbol, 16.0, tint))
+                .child(label(caption, 12.0, 480.0, tint).shrink().truncate()),
+        );
+    } else {
+        footer = footer.child(spacer().grow(1.0));
     }
+    footer = footer.child(button(
+        p,
+        "save-settings",
+        "Сохранить",
+        !s.saving && s.installing.is_none() && e.sample.is_none() && e.importing.is_none(),
+        true,
+        |s, _| s.save_settings(),
+    ));
     col()
+        .key("settings")
         .w_full()
         .grow(1.0)
         .shrink()
         .items_center()
+        .child(nav)
+        .child(line(p))
         .child(
             col()
-                .key(if e.tuning_open && e.section == Section::Voice {
-                    "rvc-tuning"
-                } else {
-                    "settings"
-                })
+                .key(page_key)
                 .w_full()
+                .h(0.0)
                 .grow(1.0)
                 .shrink()
                 .items_center()
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(sheet),
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .w_full()
+                        .max_w(CONTENT_WIDTH)
+                        .padding(24.0)
+                        .gap(18.0)
+                        .child(
+                            text(title)
+                                .font(TextStyle::new(25.0, 580.0).lh(33.0).tracking(-0.65))
+                                .color(p.ink),
+                        )
+                        .child(content),
+                ),
         )
         .child(line(p))
-        .child(col().w_full().max_w(720.0).px(24.0).py(10.0).child(footer))
+        .child(footer)
 }
 
 fn connection(s: &State, editor: &Editor, p: Palette) -> El {
@@ -1110,19 +1618,24 @@ fn speaker_choices<'a, T: Copy + PartialEq + 'static>(
 ) -> El {
     let mut speakers = row().w_full().flex_wrap().gap(5.0);
     for (speaker, title) in choices {
-        speakers = speakers.child(button(
-            p,
-            format!("speaker-{title}"),
-            title,
-            true,
-            speaker == current,
-            move |s, _| {
-                s.stop_playback();
-                if let Some(editor) = &mut s.editor {
-                    select(editor, speaker);
-                }
-            },
-        ));
+        let selected = speaker == current;
+        speakers = speakers.child(
+            button_frame(p, format!("speaker-{title}"), title, true, false)
+                .px(10.0)
+                .fill(if selected { p.accent_bg } else { p.bubble })
+                .child(label(
+                    title,
+                    12.5,
+                    550.0,
+                    if selected { p.accent } else { p.ink },
+                ))
+                .on_press(move |s: &mut State| {
+                    s.stop_playback();
+                    if let Some(editor) = &mut s.editor {
+                        select(editor, speaker);
+                    }
+                }),
+        );
     }
     speakers
 }
@@ -1149,6 +1662,7 @@ fn choose_recording(s: &mut State, tx: &mut Tx) {
 }
 
 const VOICE_SAMPLE: &str = "Доброе утро! Слышишь, как поют птицы? Пойдём сегодня гулять?";
+const ZONOS_PASSAGE: &str = "Вечером дождь наконец закончился, и город постепенно затих. На мокрой дороге отражались огни, а из открытого окна доносилась музыка. Мы немного помолчали, прислушиваясь к звукам улицы. Потом я спросил, не пора ли нам возвращаться домой.";
 
 fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
     let mut list = col().w_full().gap(7.0);
@@ -1171,7 +1685,7 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
         return list
             .child(row().w_full().center_y().gap(10.0)
                 .child(label(format!("Новый голос · {duration} с"),15.0,600.0,p.ink).grow(1.0))
-                .child(button(p,"sample-preview",if s.playing() {"Остановить"} else {"▷ Фрагмент"}, true,false, |s,_| s.audition_sample())))
+                .child(icon_button(p, "sample-preview", if s.playing() { "Остановить звук" } else { "Прослушать фрагмент" }, if s.playing() { &STOP } else { &PLAY }, true, s.playing(), |s, _| s.audition_sample())))
             .child(input(p,"sample-name","Название голоса",&sample.name,false,|s| Some(&mut s.editor.as_mut()?.sample.as_mut()?.name)))
             .child(input(p,"sample-text","Точные слова из записи",&sample.transcript,true,|s| Some(&mut s.editor.as_mut()?.sample.as_mut()?.transcript)))
             .child(label(if sample.transcript.text.is_empty() {"Впишите слова из фрагмента вручную. Для автоматической расшифровки нужен GigaAM."} else {"Прослушайте фрагмент и исправьте ошибки в расшифровке."},12.5,450.0,p.muted).wrap())
@@ -1212,19 +1726,23 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
             crate::app::QWEN_SAMPLE,
         )
     } else if engine == TtsEngine::Zonos3Mini {
+        let profile = e.values.zonos_profile;
+        list = list.child(
+            col().w_full().gap(7.0)
+                .child(label("Сравнить паузы на длинном ответе", 14.0, 600.0, p.ink).wrap())
+                .child(label("Одна история выбранным голосом: по предложениям или целиком. Нажмите другой вариант, чтобы переключиться.", 12.5, 450.0, p.muted).wrap())
+                .child(row().w_full().flex_wrap().gap(8.0)
+                    .child(button(p, "zonos-passage-sentences", "▷ По предложениям", s.zonos_ready, false, move |s, _| s.compare_zonos_passage(ZONOS_PASSAGE, profile, false)))
+                    .child(button(p, "zonos-passage-whole", "▷ Целиком", s.zonos_ready, false, move |s, _| s.compare_zonos_passage(ZONOS_PASSAGE, profile, true))))
+        );
         (Some(e.values.zonos_profile), s.zonos_ready, VOICE_SAMPLE)
     } else {
         let speaker = e.values.xvibe_voice;
-        list = list.child(speaker_choices(
-            p,
-            speaker,
-            XVIBE_SPEAKERS,
-            |e, speaker| {
-                e.values.xvibe_voice = speaker;
-                e.removing = None;
-                e.profile_message.clear();
-            },
-        ));
+        list = list.child(speaker_choices(p, speaker, XVIBE_SPEAKERS, |e, speaker| {
+            e.values.xvibe_voice = speaker;
+            e.removing = None;
+            e.profile_message.clear();
+        }));
         let selected = match speaker {
             XVibeVoice::Profile(id) => Some(id),
             _ => None,
@@ -1335,7 +1853,9 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
                 SileroVersion::V56
             };
             if let Some(speaker) = original.filter(|speaker| {
-                speaker.openvoice_profile().is_some() || s.silero_ready || version == SileroVersion::V4
+                speaker.openvoice_profile().is_some()
+                    || s.silero_ready
+                    || version == SileroVersion::V4
             }) {
                 item = item.child(button(
                     p,
@@ -1354,16 +1874,17 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
                     },
                 ));
             }
-            item = item.child(button(
+            item = item.child(icon_button(
                 p,
                 format!("listen-{key}"),
                 if playing {
-                    "Остановить"
+                    "Остановить звук"
                 } else {
-                    "▷ Слушать"
+                    "Прослушать голос"
                 },
+                if playing { &STOP } else { &PLAY },
                 ready,
-                false,
+                playing,
                 move |s, _| {
                     if s.previewing(voice) {
                         s.stop_playback();
@@ -1666,7 +2187,12 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
                 && recordings.clone().next().is_some()
             {
                 list = list
-                    .child(label("Голоса из библиотеки · OpenVoice", 13.0, 550.0, p.ink))
+                    .child(label(
+                        "Голоса из библиотеки · OpenVoice",
+                        13.0,
+                        550.0,
+                        p.ink,
+                    ))
                     .child(speaker_choices(
                         p,
                         editor.values.silero_voice,
@@ -1759,12 +2285,9 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
             KOKORO_RU_SPEAKERS,
             |e, speaker| e.values.kokoro_ru_voice = speaker,
         ),
-        TtsEngine::Vosk => speaker_choices(
-            p,
-            editor.values.voice,
-            VOSK_SPEAKERS,
-            |e, speaker| e.values.voice = speaker,
-        ),
+        TtsEngine::Vosk => speaker_choices(p, editor.values.voice, VOSK_SPEAKERS, |e, speaker| {
+            e.values.voice = speaker
+        }),
     };
     let selected = voice(&editor.values);
     let sample = if editor.values.supports_smoothing() {
@@ -1842,84 +2365,6 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
                 }
             },
         ));
-    }
-    let mut install = col().w_full().gap(7.0);
-    for (kind, title, ready) in [
-        (Install::GigaAm, "GigaAM RU · распознавание", s.gigaam_ready),
-        (Install::Vosk, "Vosk TTS", s.vosk_ready),
-        (
-            Install::Silero(SileroVersion::V56),
-            "Silero TTS 5.6",
-            s.silero_ready,
-        ),
-        (
-            Install::Silero(SileroVersion::V4),
-            "Silero TTS 4.0",
-            s.silero_v4_ready,
-        ),
-        (Install::Piper, "Piper TTS · Ирина", s.piper_ready),
-        (
-            Install::TinyVocaRu,
-            "tiny-voca-ru · 2 голоса",
-            s.tiny_voca_ru_ready,
-        ),
-        (
-            Install::XVibePocketTts,
-            "xVibePocketTTS",
-            s.xvibe_ready,
-        ),
-        (Install::KokoroRu, "Kokoro RU · 3 голоса", s.kokoro_ru_ready),
-        (Install::QwenRu, "Qwen RU · 1.7B · MLX", s.qwen_ru_ready),
-        (
-            Install::QwenCompact,
-            "Qwen Base · 0.6B · голоса из записей",
-            s.qwen_compact_ready,
-        ),
-        (Install::Kokoro, "Kokoro · английский", s.kokoro_ready),
-        (Install::Zonos3Mini, "ZONOS3-Mini · Metal", s.zonos_ready),
-    ] {
-        if (matches!(kind, Install::Silero(_)) && !cfg!(target_os = "macos"))
-            || (matches!(kind, Install::QwenRu | Install::QwenCompact) && !QWEN_SUPPORTED)
-            || (kind == Install::Zonos3Mini && !ZONOS_SUPPORTED)
-        {
-            continue;
-        }
-        install = install.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(label(title, 13.0, 550.0, p.ink).grow(1.0))
-                .child(if ready && kind == Install::Kokoro {
-                    button(
-                        p,
-                        "kokoro-preview",
-                        "Прослушать",
-                        true,
-                        false,
-                        |s, _| {
-                            s.replay(
-                                "Hello! This is Kokoro. Would you like to hear how it sounds in English?",
-                                crate::speech::Voice::Kokoro,
-                            )
-                        },
-                    )
-                } else if ready {
-                    label("Установлен", 12.0, 450.0, p.muted)
-                } else {
-                    button(
-                        p,
-                        format!("install-{title}"),
-                        "Установить",
-                        s.installing.is_none(),
-                        false,
-                        move |s, _| s.install(kind),
-                    )
-                }),
-        );
-    }
-    if s.installing.is_some() {
-        install = install.child(label(&s.progress, 12.0, 500.0, p.muted));
     }
     let mut panel = col()
         .w_full()
@@ -1999,106 +2444,133 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
                 },
             ));
     }
-    panel
-        .child(preview)
-        .child(line(p))
-        .child(label("Локальные модели", 14.0, 600.0, p.ink))
-        .child(install)
+    panel.child(preview)
 }
 
-fn search(s: &State, p: Palette) -> El {
-    let search = text_input(&s.search, TextStyle::new(15.0, 500.0))
-        .key("search-field")
-        .label("Поиск и команды")
-        .placeholder("Введите команду или название чата", p.muted)
-        .color(p.ink)
-        .padding(10.0)
-        .w_full()
-        .h(42.0)
-        .radius(9.0)
-        .fill(p.field)
-        .on_edit(|s: &mut State| &mut s.search);
-    let query = s.search.text.to_lowercase();
-    let mut panel = col()
-        .w_full()
-        .max_w(620.0)
-        .padding(24.0)
-        .gap(8.0)
-        .child(search)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(button(
-                    p,
-                    "palette-new",
-                    "Новый чат",
-                    !s.busy(),
-                    false,
-                    |s, tx| {
-                        s.palette = false;
-                        s.new_chat();
-                        tx.focus("composer", false);
-                    },
-                ))
-                .child(button(
-                    p,
-                    "palette-settings",
-                    "Настройки",
-                    s.live.is_none(),
-                    false,
-                    |s, _| {
-                        s.open_settings(Section::Connection);
-                    },
-                ))
-                .child(spacer().grow(1.0))
-                .child(button(
-                    p,
-                    "palette-close",
-                    "Закрыть",
-                    true,
-                    false,
-                    |s, _| s.palette = false,
-                )),
-        );
-    for chat in &s.chats {
-        let title = chat.title();
-        if !title.to_lowercase().contains(&query) {
+fn model_library(s: &State, p: Palette) -> El {
+    let mut install = col().w_full().gap(7.0);
+    for (kind, title, ready) in [
+        (Install::GigaAm, "GigaAM RU · распознавание", s.gigaam_ready),
+        (Install::Vosk, "Vosk TTS", s.vosk_ready),
+        (
+            Install::Silero(SileroVersion::V56),
+            "Silero TTS 5.6",
+            s.silero_ready,
+        ),
+        (
+            Install::Silero(SileroVersion::V4),
+            "Silero TTS 4.0",
+            s.silero_v4_ready,
+        ),
+        (Install::Piper, "Piper TTS · Ирина", s.piper_ready),
+        (
+            Install::TinyVocaRu,
+            "tiny-voca-ru · 2 голоса",
+            s.tiny_voca_ru_ready,
+        ),
+        (Install::XVibePocketTts, "xVibePocketTTS", s.xvibe_ready),
+        (Install::KokoroRu, "Kokoro RU · 3 голоса", s.kokoro_ru_ready),
+        (Install::QwenRu, "Qwen RU · 1.7B · MLX", s.qwen_ru_ready),
+        (
+            Install::QwenCompact,
+            "Qwen Base · 0.6B · голоса из записей",
+            s.qwen_compact_ready,
+        ),
+        (Install::Kokoro, "Kokoro · английский", s.kokoro_ready),
+        (Install::Zonos3Mini, "ZONOS3-Mini · Metal", s.zonos_ready),
+    ] {
+        if (matches!(kind, Install::Silero(_)) && !cfg!(target_os = "macos"))
+            || (matches!(kind, Install::QwenRu | Install::QwenCompact) && !QWEN_SUPPORTED)
+            || (kind == Install::Zonos3Mini && !ZONOS_SUPPORTED)
+        {
             continue;
         }
-        let id = chat.id;
-        panel = panel.child(row().child(button(
-            p,
-            format!("search-{id}"),
-            title,
-            !s.busy(),
-            false,
-            move |s, tx| {
-                s.palette = false;
-                s.select_chat(id);
-                tx.scroll_to_bottom_instant("messages");
-            },
-        )));
+        let running = s.installing == Some(kind);
+        let status = if running {
+            "Устанавливаем…"
+        } else if ready {
+            "Установлена"
+        } else {
+            "Не установлена"
+        };
+        let row_icon = if kind == Install::GigaAm { &MIC } else { &WAVE };
+        let status_icon = if running {
+            &CLOCK
+        } else if ready {
+            &CHECK
+        } else {
+            &DOWNLOAD
+        };
+        let tint = if ready {
+            p.ready
+        } else if running {
+            p.accent
+        } else {
+            p.muted
+        };
+        let action = if ready && kind == Install::Kokoro {
+            icon_button(
+                p,
+                "kokoro-preview",
+                "Прослушать",
+                &PLAY,
+                true,
+                false,
+                |s, _| {
+                    s.replay(
+                        "Hello! This is Kokoro. Would you like to hear how it sounds in English?",
+                        Voice::Kokoro,
+                    )
+                },
+            )
+        } else if !ready {
+            icon_button(
+                p,
+                format!("install-{title}"),
+                &format!("Установить {title}"),
+                &DOWNLOAD,
+                s.installing.is_none(),
+                false,
+                move |s, _| s.install(kind),
+            )
+        } else {
+            el().size(31.0, 31.0)
+        };
+        install = install.child(
+            row()
+                .w_full()
+                .h(48.0)
+                .px(9.0)
+                .center_y()
+                .gap(8.0)
+                .radius(8.0)
+                .fill(p.field)
+                .border(1.0, p.border)
+                .child(glyph(row_icon, 17.0, p.muted))
+                .child(
+                    label(title, 13.0, 520.0, p.ink)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .h(28.0)
+                        .center_y()
+                        .gap(4.0)
+                        .help(status)
+                        .child(glyph(status_icon, 15.0, tint))
+                        .child(label(status, 11.5, 460.0, tint)),
+                )
+                .child(action),
+        );
     }
-    col()
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .items_center()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(panel)
+    install
 }
 
 pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if event.is_command('p') && event.mods.shift && s.editor.is_none() {
-        s.palette = !s.palette;
-        s.search.clear();
-        if s.palette {
-            tx.focus("search-field", false);
-        }
-    } else if event.is_command(',') {
+    if event.is_command(',') {
         s.open_settings(Section::Connection);
     } else if event.is_command('t') && s.editor.is_none() {
         s.new_chat();
@@ -2106,8 +2578,6 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     } else if matches!(event.key, Key::Escape) {
         if s.editor.is_some() {
             s.close_settings();
-        } else if s.palette {
-            s.palette = false;
         } else if matches!(s.live.as_ref().map(|l| l.phase), Some(LivePhase::Active)) {
             s.toggle_live();
         } else if s.playing() {

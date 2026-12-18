@@ -23,6 +23,8 @@ use crate::settings::{
 };
 use crate::speech::Voice;
 
+pub const MODELS_INSTALLED: &str = "Модели установлены.";
+
 // Keep pronunciation local. Only content is included in subsequent Go requests.
 pub struct ChatMessage {
     pub role: Role,
@@ -56,6 +58,7 @@ pub struct Chat {
     pub id: Uuid,
     pub messages: Vec<ChatMessage>,
     pub draft: TextEdit,
+    pub away_from_latest: bool,
 }
 
 impl Chat {
@@ -64,6 +67,7 @@ impl Chat {
             id: Uuid::new_v4(),
             messages: Vec::new(),
             draft: TextEdit::default(),
+            away_from_latest: false,
         }
     }
 
@@ -233,6 +237,7 @@ pub enum Section {
     Connection,
     Chat,
     Voice,
+    Models,
 }
 
 pub struct SampleEditor {
@@ -310,6 +315,7 @@ struct Playback {
     live: bool,
     cancelled: Arc<AtomicBool>,
     replay: bool,
+    message: Option<(usize, bool)>,
     english_fallback: bool,
     sentences: Sentences,
     queue: VecDeque<String>,
@@ -333,8 +339,7 @@ impl Playback {
                     version: SileroVersion::V56,
                     intonation: Intonation::Natural,
                     ..
-                }
-                | Voice::OpenVoice {
+                } | Voice::OpenVoice {
                     intonation: Intonation::Natural,
                     ..
                 }
@@ -342,7 +347,10 @@ impl Playback {
     }
 
     fn next_text(&mut self, english_ready: bool) -> Option<String> {
-        if matches!(self.voice, Voice::Zonos3Mini(_) | Voice::XVibePocketTts { .. }) {
+        if matches!(
+            self.voice,
+            Voice::Zonos3Mini(_) | Voice::XVibePocketTts { .. }
+        ) {
             if self.reply_chars <= PASSAGE_CHAR_LIMIT {
                 return if self.closed {
                     take_passage(&mut self.queue, english_ready, false)
@@ -406,8 +414,6 @@ pub struct State {
     pub reply: Option<Reply>,
     pub live: Option<Live>,
     pub recording: Recording,
-    pub palette: bool,
-    pub search: TextEdit,
     playback: Option<Playback>,
     pending_save: Option<Settings>,
     record_clock: Option<JoinHandle<()>>,
@@ -498,8 +504,6 @@ impl State {
             reply: None,
             live: None,
             recording: Recording::Idle,
-            palette: false,
-            search: TextEdit::default(),
             playback: None,
             pending_save: None,
             record_clock: None,
@@ -578,9 +582,7 @@ impl State {
             Voice::TinyVocaRu { .. } => self.tiny_voca_ru_ready,
             Voice::XVibePocketTts {
                 speaker: XVibeVoice::Profile(id),
-            } => {
-                self.xvibe_ready && self.profiles.iter().any(|profile| profile.id == id)
-            }
+            } => self.xvibe_ready && self.profiles.iter().any(|profile| profile.id == id),
             Voice::XVibePocketTts { .. } => self.xvibe_ready,
             Voice::KokoroRu { .. } => self.kokoro_ru_ready,
             Voice::QwenRu(id, size) => {
@@ -600,7 +602,7 @@ impl State {
     }
 
     pub fn select_composer_sound(&mut self, select: impl FnOnce(&mut Settings)) {
-        if self.can_edit() && self.editor.is_none() && !self.palette {
+        if self.can_edit() && self.editor.is_none() {
             let previous = voice(self.composer_sound());
             select(
                 self.composer_sound
@@ -619,6 +621,16 @@ impl State {
 
     pub fn playing(&self) -> bool {
         self.playback.is_some()
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.playback.as_ref().is_some_and(|p| p.active.is_some())
+    }
+
+    pub fn replaying_message(&self, index: usize, comparison: bool) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|p| p.message == Some((index, comparison)))
     }
 
     pub fn can_live(&self) -> bool {
@@ -650,6 +662,7 @@ impl State {
         if let Some(position) = self.chats.iter().position(|chat| chat.id == id) {
             self.stop_playback();
             self.active = position;
+            self.chat_mut().away_from_latest = false;
             self.notice.clear();
         }
     }
@@ -661,7 +674,8 @@ impl State {
         let Some(position) = self.chats.iter().position(|chat| chat.id == id) else {
             return;
         };
-        if position == self.active {
+        let was_active = position == self.active;
+        if was_active {
             self.stop_playback();
         }
         self.chats.remove(position);
@@ -672,13 +686,16 @@ impl State {
             self.active -= 1;
         }
         self.active = self.active.min(self.chats.len() - 1);
+        if was_active {
+            self.chat_mut().away_from_latest = false;
+            self.notice.clear();
+        }
     }
 
     pub fn open_settings(&mut self, section: Section) {
         if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
             return;
         }
-        self.palette = false;
         self.notice.clear();
         self.editor = Some(Editor::new(&self.settings, section));
     }
@@ -784,8 +801,7 @@ impl State {
                 | Voice::OpenVoice { profile: current, .. }
                 | Voice::XVibePocketTts { speaker: XVibeVoice::Profile(current) }
                 if current == id
-        )
-        {
+        ) {
             editor.profile_message = "Сначала выберите другой голос и сохраните настройки.".into();
             return;
         }
@@ -856,9 +872,7 @@ impl State {
             | Voice::Zonos3Mini(id)
             | Voice::XVibePocketTts {
                 speaker: XVibeVoice::Profile(id),
-            }
-                if !self.profiles.iter().any(|profile| profile.id == id) =>
-            {
+            } if !self.profiles.iter().any(|profile| profile.id == id) => {
                 self.notice = "Не найден образец выбранного голоса.".into();
                 return;
             }
@@ -986,6 +1000,7 @@ impl State {
             self.notice = "Сократите сообщение до 12 000 символов.".into();
             return;
         }
+        self.chat_mut().draft.clear();
         self.request(text, false);
         tx.scroll_to_bottom_instant("messages");
     }
@@ -1122,6 +1137,9 @@ impl State {
 
     fn save_reply(&mut self, reply: Reply, text: String) {
         if text.trim().is_empty() {
+            if !reply.live {
+                self.chat_mut().draft = TextEdit::new(reply.content);
+            }
             return;
         }
         self.chat_mut().messages.extend([
@@ -1130,13 +1148,31 @@ impl State {
         ]);
         if reply.live {
             self.accept_live();
-        } else {
-            self.chat_mut().draft.clear();
         }
     }
 
     pub fn replay(&mut self, text: &str, selected: Voice) {
         self.replay_voice(text, selected, true);
+    }
+
+    pub fn compare_zonos_passage(&mut self, text: &str, profile: ProfileId, whole: bool) {
+        let selected = Voice::Zonos3Mini(profile);
+        if !whole {
+            self.replay_voice(text, selected, false);
+            return;
+        }
+        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
+            return;
+        }
+        let id = self.id();
+        self.begin_playback(id, selected, false, None, false);
+        if let Some(audio) = self.playback.as_mut().filter(|audio| audio.id == id) {
+            audio.replay = true;
+            audio.queue.push_back(text.to_owned());
+            audio.reply_chars = text.chars().count();
+            audio.closed = true;
+        }
+        self.pump();
     }
 
     pub fn replay_message(&mut self, index: usize, comparison: bool) {
@@ -1148,6 +1184,9 @@ impl State {
         if let Some(message) = self.chat().messages.get(index) {
             let text = message.replay_text(selected).to_owned();
             self.replay_voice(&text, selected, !comparison);
+            if let Some(playback) = self.playback.as_mut().filter(|p| p.replay) {
+                playback.message = Some((index, comparison));
+            }
         }
     }
 
@@ -1184,6 +1223,7 @@ impl State {
             live,
             cancelled: Arc::new(AtomicBool::new(false)),
             replay: false,
+            message: None,
             english_fallback,
             sentences: match selected {
                 Voice::QwenRu(..) | Voice::Silero { .. } | Voice::OpenVoice { .. } => {
@@ -1421,10 +1461,6 @@ impl State {
         });
     }
 
-    pub fn record_level(&self) -> f32 {
-        self.engine.microphone.level()
-    }
-
     // Hide DNS and TLS setup behind microphone startup or speech after a long pause.
     // Never block a real request on this best-effort connection.
     fn prepare_live_connection(&mut self) {
@@ -1546,8 +1582,11 @@ impl State {
             }
             .into();
         }
-        if self.playing() {
+        if self.is_speaking() {
             return "Озвучиваем ответ…".into();
+        }
+        if self.playing() {
+            return "Готовим озвучку…".into();
         }
         String::new()
     }
@@ -1701,7 +1740,7 @@ impl State {
                         if kind == Install::Kokoro && self.kokoro_ready {
                             self.warm(Voice::Kokoro);
                         }
-                        self.notice = "Модели установлены.".into();
+                        self.notice = MODELS_INSTALLED.into();
                         if let Some(settings) = self.pending_save.take() {
                             self.save(settings);
                         } else if cfg!(windows)
@@ -1934,7 +1973,7 @@ impl State {
     pub fn example(&mut self) {
         self.chat_mut().messages = vec![
             ChatMessage { spoken: None, role: Role::User, content: "Что такое живой разговор?".into() },
-            ChatMessage { spoken: None, role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЕсли хотите уточнить вопрос, начните говорить прямо во время ответа.".into() },
+            ChatMessage { spoken: None, role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЧтобы задать следующий вопрос, дождитесь окончания ответа или остановите звук.".into() },
             ChatMessage { spoken: None, role: Role::User, content: "Тогда расскажи про локальные голоса.".into() },
         ];
         self.chat_mut().draft = TextEdit::new("Как выбрать голос для разговора?");
@@ -2087,6 +2126,85 @@ impl Drop for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_stays_fixed_and_history_keeps_its_position() {
+        let keys = [
+            "composer-scroll",
+            "record",
+            "live-chat",
+            "stop-audio",
+            "send",
+            "composer-models",
+        ];
+        for size in [(980.0, 740.0), (490.0, 560.0)] {
+            let mut state = State::new();
+            state.example();
+            state.notice.clear();
+            state.composer_sound = Some(Settings::default());
+            for index in 0..28 {
+                state.chat_mut().messages.push(ChatMessage::new(
+                    if index % 2 == 0 {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    },
+                    format!("Реплика {index}. Разговор о голосовых моделях."),
+                    SpeechHints::default(),
+                ));
+            }
+            let mut runtime =
+                rune::Runtime::new(state, crate::ui::view, size, rune::Env::new(true, 1.0));
+            runtime.frame(1.0 / 60.0);
+            let positions = |rt: &rune::Runtime<State>| {
+                let elements = rt.elements();
+                keys.map(|key| {
+                    elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap()
+                        .rect
+                })
+            };
+            let baseline = positions(&runtime);
+            runtime.update(|_, tx| tx.focus("composer", false));
+            runtime.frame(1.0 / 60.0);
+            runtime.paste("Длинный черновик.\n".repeat(12));
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.scroll_offset_f64("composer-scroll").unwrap().1 > 0.0);
+            assert_eq!(positions(&runtime), baseline);
+
+            runtime.update(|_, tx| tx.scroll_to_instant("messages", 0.0, 96.0));
+            runtime.frame(1.0 / 60.0);
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("jump-latest").is_some());
+            let scrolled = runtime.scroll_offset_f64("messages").unwrap().1;
+
+            runtime.update(|s, _| {
+                s.notice = "Проверьте подключение. ".repeat(9);
+                s.recording = Recording::Recognizing;
+                s.chat_mut().messages.push(ChatMessage::new(
+                    Role::Assistant,
+                    "Новое сообщение.".into(),
+                    SpeechHints::default(),
+                ));
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(positions(&runtime), baseline);
+            assert_eq!(runtime.scroll_offset_f64("messages").unwrap().1, scrolled);
+
+            let (x, y) = runtime.find("jump-latest").unwrap();
+            runtime.pointer_move(x, y);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.scroll_offset_f64("messages").unwrap().1 > scrolled);
+            assert!(runtime.find("jump-latest").is_none());
+            assert_eq!(positions(&runtime), baseline);
+            runtime.update(|s, _| s.recording = Recording::Idle);
+        }
+    }
 
     #[test]
     fn reply_uses_composer_voice_and_preserves_chat_settings_and_default_voice() {
@@ -2304,7 +2422,13 @@ mod tests {
     #[test]
     fn zonos_starts_long_replies_before_the_text_is_complete() {
         let (mut state, _) = provisional();
-        state.begin_playback(42, Voice::Zonos3Mini(ProfileId::Eugene), false, Some(vec![]), true);
+        state.begin_playback(
+            42,
+            Voice::Zonos3Mini(ProfileId::Eugene),
+            false,
+            Some(vec![]),
+            true,
+        );
         state.playback.as_mut().unwrap().closed = false;
         state.enqueue(42, "Привет! Всё нормально, на связи. ", false);
         assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
@@ -2312,7 +2436,10 @@ mod tests {
         state.enqueue(42, &format!("{sentence} ").repeat(4), false);
         let audio = state.playback.as_mut().unwrap();
         assert!(!audio.closed);
-        assert_eq!(audio.next_text(false).as_deref(), Some("Привет! Всё нормально, на связи."));
+        assert_eq!(
+            audio.next_text(false).as_deref(),
+            Some("Привет! Всё нормально, на связи.")
+        );
         assert_eq!(audio.next_text(false).as_deref(), Some(sentence));
     }
 

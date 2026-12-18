@@ -7,7 +7,7 @@ edition = "2024"
 ui-checks = ["rune/tooling"]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "7acc53d3edaad58b6da30998a42f7e162e780bf1", default-features = false, features = ["accessibility", "cpu-boot", "devtools", "embedded-fonts", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "png", "text-edit", "text-selection", "uber-shaders", "direct-dx12", "direct-vulkan"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7acc53d3edaad58b6da30998a42f7e162e780bf1", default-features = false, features = ["accessibility", "cpu-boot", "devtools", "embedded-fonts", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "png", "svg", "text-edit", "text-selection", "uber-shaders", "direct-dx12", "direct-vulkan"] }
 base64 = "0.22"
 bzip2 = "0.4"
 dirs = "6"

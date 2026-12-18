@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::microphone::WAV_RATE;
+use std::io::Write;
 
 pub const FRAME: usize = 256;
-const PREROLL: usize = 16;
+const PREROLL: usize = 24;
 const ONSET: usize = 6;
 const SHORT_TURN: usize = 75;
 const SHORT_SILENCE: usize = 32;
@@ -16,6 +17,59 @@ const QUICK_SHORT: usize = 20; // 320 ms
 const QUICK_QUESTION: usize = 22; // 352 ms
 const QUICK_LONG: usize = 27; // 432 ms
 const MAX_FRAMES: usize = 28 * WAV_RATE as usize / FRAME;
+
+/// A neural speech gate complements Earshot's frame scores. The model runs on
+/// the capture worker and its state is reset whenever audio capture is reset.
+pub struct SpeechVad {
+    earshot: earshot::Detector,
+    silero: sherpa_onnx::VoiceActivityDetector,
+    _model_file: tempfile::NamedTempFile,
+}
+
+impl SpeechVad {
+    pub fn new() -> Result<Self, String> {
+        let mut model = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        model
+            .write_all(include_bytes!("../assets/silero-vad.onnx"))
+            .map_err(|e| e.to_string())?;
+        let config = sherpa_onnx::VadModelConfig {
+            silero_vad: sherpa_onnx::SileroVadModelConfig {
+                model: Some(model.path().to_string_lossy().into_owned()),
+                threshold: 0.5,
+                min_silence_duration: 0.1,
+                min_speech_duration: 0.064,
+                window_size: 512,
+                max_speech_duration: 30.0,
+            },
+            sample_rate: WAV_RATE as i32,
+            num_threads: 1,
+            provider: Some("cpu".into()),
+            ..Default::default()
+        };
+        let silero = sherpa_onnx::VoiceActivityDetector::create(&config, 32.0)
+            .ok_or("Не удалось запустить Silero VAD.")?;
+        Ok(Self {
+            earshot: earshot::Detector::default(),
+            silero,
+            _model_file: model,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.earshot = earshot::Detector::default();
+        self.silero.reset();
+    }
+
+    pub fn predict(&mut self, frame: &[i16; FRAME]) -> f32 {
+        let audio: Vec<f32> = frame.iter().map(|&s| s as f32 / 32768.0).collect();
+        self.silero.accept_waveform(&audio);
+        while !self.silero.is_empty() {
+            self.silero.pop();
+        }
+        let score = self.earshot.predict_i16(frame);
+        if self.silero.detected() { score } else { 0.0 }
+    }
+}
 
 /// A recognition result can shorten only the pause that produced it.
 /// The audio thread never waits for the recognizer.
@@ -173,6 +227,36 @@ impl TurnDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neural_vad_rejects_silence_and_can_reset() {
+        let mut vad = SpeechVad::new().expect("load bundled VAD");
+        for _ in 0..100 {
+            assert_eq!(vad.predict(&[0; FRAME]), 0.0);
+        }
+        vad.reset();
+        assert_eq!(vad.predict(&[0; FRAME]), 0.0);
+    }
+
+    #[test]
+    #[ignore = "requires EFIR_TEST_VAD_WAV: 16 kHz mono PCM speech fixture"]
+    fn neural_vad_detects_speech_fixture() {
+        let path = std::env::var("EFIR_TEST_VAD_WAV").unwrap();
+        let mut reader = hound::WavReader::open(path).unwrap();
+        assert_eq!(reader.spec().sample_rate, WAV_RATE);
+        assert_eq!(reader.spec().channels, 1);
+        let samples: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
+        let mut vad = SpeechVad::new().unwrap();
+        let mut detector = TurnDetector::default();
+        let started = samples.chunks_exact(FRAME).any(|frame| {
+            let frame: [i16; FRAME] = frame.try_into().unwrap();
+            matches!(
+                detector.push(frame, vad.predict(&frame)),
+                Some(TurnEvent::Start)
+            )
+        });
+        assert!(started, "speech fixture was not detected");
+    }
 
     #[test]
     fn short_noise_and_internal_pause_do_not_end_a_turn() {

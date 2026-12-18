@@ -1682,6 +1682,7 @@ dependencies = [
  "rune-core",
  "rune-deflate",
  "rune-objc",
+ "rune-svg",
  "rune-vector",
  "rune-win32",
 ]
@@ -1920,6 +1921,7 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=7acc53d3edaad58b6da30998a42f7e162e780bf1#7acc53d3edaad58b6da30998a42f7e162e780bf1"
 dependencies = [
  "rune-core",
+ "rune-deflate",
 ]
 
 [[package]]

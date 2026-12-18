@@ -477,7 +477,7 @@ fn process_audio(
     let mut buffer = Vec::new();
     let mut processed = Vec::new();
     let mut turns = TurnDetector::default();
-    let mut vad = earshot::Detector::default();
+    let mut vad = crate::live_voice::SpeechVad::new()?;
     let mut playback = Playback::default();
     let mut started = Instant::now();
     let mut rapid_restarts = 0;
@@ -508,7 +508,7 @@ fn process_audio(
             }
             buffer.clear();
             processed.clear();
-            vad = earshot::Detector::default();
+            vad.reset();
             playback.generation += 1;
             drop(audio);
             (audio, input) = AudioEngine::start().map_err(|error| {
@@ -547,7 +547,7 @@ fn process_audio(
         let consumed = (processed.len() / FRAME) * FRAME;
         for frame in processed[..consumed].chunks_exact(FRAME) {
             let pcm: [i16; FRAME] = frame.try_into().expect("fixed frame size");
-            let score = vad.predict_i16(&pcm);
+            let score = vad.predict(&pcm);
             match turns.push(pcm, score) {
                 Some(TurnEvent::Start) => events(LiveMicEvent::Start),
                 Some(TurnEvent::Resumed) => events(LiveMicEvent::Resumed),
@@ -571,7 +571,7 @@ fn process_audio(
                 }
                 playback.active = Some(id);
                 turns = TurnDetector::default();
-                vad = earshot::Detector::default();
+                vad.reset();
                 buffer.clear();
                 processed.clear();
             }

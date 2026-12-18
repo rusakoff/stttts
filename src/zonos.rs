@@ -197,12 +197,7 @@ impl Server {
     ) -> Result<(), String> {
         let speaker = self.speaker(reference)?;
         loop {
-            let end = text.char_indices().nth(360).map_or(text.len(), |(end, _)| {
-                text[..end]
-                    .rfind(char::is_whitespace)
-                    .filter(|&at| at > 0)
-                    .unwrap_or(end)
-            });
+            let end = crate::sentences::speech_chunk_end(text, 360);
             let fragment = text[..end].trim();
             let mut response = self.post(
                 "/v2/generate",
@@ -273,6 +268,8 @@ fn read_pcm(
 struct Playback {
     opening: Vec<f32>,
     gain: Option<f32>,
+    target_gain: f32,
+    level_window: Vec<f32>,
     trailing: usize,
     audible: bool,
 }
@@ -301,14 +298,27 @@ impl Playback {
         if samples.is_empty() || samples.iter().all(|sample| sample.abs() <= 0.001) {
             return true;
         }
-        self.gain = Some(speech_gain(&samples));
+        self.target_gain = speech_gain(&samples);
+        self.gain = Some(self.target_gain);
         self.emit(&samples, send)
     }
 
     fn emit(&mut self, samples: &[f32], send: &mut impl FnMut(Vec<u8>) -> bool) -> bool {
-        let gain = self.gain.unwrap_or(1.0);
+        let mut gain = self.gain.unwrap_or(1.0);
         let mut bytes = Vec::with_capacity(samples.len() * 2);
         for &sample in samples {
+            self.level_window.push(sample);
+            if self.level_window.len() == PCM_RATE as usize / 2 {
+                let power = self.level_window.iter().map(|value| value * value).sum::<f32>()
+                    / self.level_window.len() as f32;
+                if power > 0.0001 {
+                    let desired = speech_gain(&self.level_window);
+                    // Correct gently, keeping normal emphasis within a phrase.
+                    self.target_gain = (gain * 0.65 + desired * 0.35).clamp(0.25, 4.0);
+                }
+                self.level_window.clear();
+            }
+            gain += (self.target_gain - gain) / (PCM_RATE as f32 * 0.15);
             let scaled = sample * gain;
             // A soft knee keeps strong transients below the playback ceiling.
             let amplitude = scaled.abs();
@@ -326,6 +336,7 @@ impl Playback {
             }
             bytes.extend_from_slice(&pcm.to_le_bytes());
         }
+        self.gain = Some(gain);
         send(bytes)
     }
 
@@ -401,4 +412,26 @@ fn speech_gain(samples: &[f32]) -> f32 {
         / samples.len() as f64;
     let lufs = -0.691 + 10.0 * level.log10();
     10_f64.powf((-21.5 - lufs).min(12.0) / 20.0) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gain_adjusts_smoothly_after_a_quiet_opening() {
+        let tone = |amplitude: f32, count: usize| {
+            (0..count)
+                .map(|i| amplitude * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / PCM_RATE as f32).sin())
+                .collect::<Vec<_>>()
+        };
+        let mut playback = Playback::default();
+        let mut output = Vec::new();
+        let mut collect = |pcm: Vec<u8>| { output.extend(pcm); true };
+        assert!(playback.push(tone(0.01, PCM_RATE as usize / 5), &mut collect));
+        let initial_gain = playback.gain.unwrap();
+        assert!(playback.push(tone(0.25, PCM_RATE as usize * 2), &mut collect));
+        assert!(playback.gain.unwrap() < initial_gain);
+        assert!(playback.target_gain < initial_gain);
+    }
 }

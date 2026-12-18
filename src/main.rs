@@ -14,13 +14,15 @@ mod sentences;
 mod settings;
 mod speech;
 mod ui;
-mod zonos;
 #[cfg(target_os = "macos")]
 mod voice_io;
+mod zonos;
 
 fn main() {
     let app = rune::AppSpec {
         min_size: Some((490.0, 560.0)),
+        fonts: &[include_bytes!("../assets/GolosText.ttf")],
+        families: ("Golos Text", "ui-monospace"),
         setup: Some(app::State::setup),
         poll: Some(|state, _, tx| state.poll(tx)),
         on_key: Some(ui::on_key),

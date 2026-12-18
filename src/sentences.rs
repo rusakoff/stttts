@@ -84,6 +84,40 @@ pub fn is_english_text(text: &str) -> bool {
 
 pub const PASSAGE_CHAR_LIMIT: usize = 190;
 
+/// Prefer a sentence or clause boundary when a passage exceeds the model limit.
+/// Return a byte offset so Cyrillic and combining marks stay intact.
+pub fn speech_chunk_end(text: &str, limit: usize) -> usize {
+    let Some((cut, _)) = text.char_indices().nth(limit) else {
+        return text.len();
+    };
+    let prefix = &text[..cut];
+    let minimum = limit / 2;
+    let mut sentence = None;
+    let mut clause = None;
+    let mut space = None;
+    for (count, (index, ch)) in prefix.char_indices().enumerate() {
+        if ch.is_whitespace() {
+            space = Some(index);
+            if count >= minimum {
+                let before = prefix[..index].trim_end_matches(['"', '»', '”', ')']);
+                if before.ends_with(['.', '!', '?', '…']) {
+                    sentence = Some(index);
+                } else if before.ends_with([',', ';', ':', '—']) {
+                    clause = Some(index);
+                }
+            }
+        }
+    }
+    sentence.or(clause).or(space.filter(|&i| i > 0)).unwrap_or_else(|| {
+        text.grapheme_indices(true)
+            .map(|(index, _)| index)
+            .take_while(|&index| index <= cut)
+            .last()
+            .filter(|&index| index > 0)
+            .unwrap_or_else(|| text.graphemes(true).next().unwrap().len())
+    })
+}
+
 /// Keep prosody across sentence boundaries. Never
 /// split a complete sentence to fit the smaller multi-sentence budget.
 pub fn take_passage(
@@ -224,23 +258,15 @@ impl Sentences {
                 .chars()
                 .filter(|c| !matches!(c, '*' | '_' | '`' | '~' | '|'))
                 .collect();
-            let mut chunk = String::new();
-            for word in plain.split_whitespace() {
-                if !chunk.is_empty() && chunk.chars().count() + word.chars().count() > 350 {
-                    output.push(std::mem::take(&mut chunk));
+            let normalized = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut remaining = normalized.as_str();
+            while !remaining.is_empty() {
+                let end = speech_chunk_end(remaining, 360);
+                let chunk = remaining[..end].trim();
+                if chunk.chars().any(char::is_alphanumeric) {
+                    output.push(chunk.to_owned());
                 }
-                if !chunk.is_empty() {
-                    chunk.push(' ');
-                }
-                for c in word.chars() {
-                    if chunk.chars().count() == 360 {
-                        output.push(std::mem::take(&mut chunk));
-                    }
-                    chunk.push(c);
-                }
-            }
-            if chunk.chars().any(char::is_alphanumeric) {
-                output.push(chunk);
+                remaining = remaining[end..].trim_start();
             }
         }
         self.pending = remainder;
@@ -254,6 +280,29 @@ impl Sentences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_speech_prefers_sentence_and_clause_boundaries() {
+        let sentence = format!("{}конец. ", "слово ".repeat(36));
+        let text = format!("{}{}", sentence, "продолжение ".repeat(20));
+        let end = speech_chunk_end(&text, 360);
+        assert_eq!(text[..end].trim(), sentence.trim());
+
+        let clause = format!("{}однако, ", "слово ".repeat(35));
+        let text = format!("{}{}", clause, "продолжение ".repeat(20));
+        let chunks = Sentences::default().push(&text, true);
+        assert_eq!(chunks[0], clause.trim());
+        assert_eq!(chunks.join(" "), text.trim());
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 360));
+    }
+
+    #[test]
+    fn long_unbroken_words_do_not_split_combining_accents() {
+        let text = format!("{}а\u{301}б", "а".repeat(359));
+        let end = speech_chunk_end(&text, 360);
+        assert!(!text[end..].starts_with('\u{301}'));
+        assert_eq!(format!("{}{}", &text[..end], &text[end..]), text);
+    }
 
     #[test]
     fn short_sentence_waits_for_one_followup_without_changing_punctuation() {
