@@ -1,0 +1,361 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::microphone::WAV_RATE;
+
+pub const FRAME: usize = 256;
+const PREROLL: usize = 16;
+const ONSET: usize = 6;
+const SHORT_TURN: usize = 75;
+const SHORT_SILENCE: usize = 32;
+const LONG_SILENCE: usize = 46;
+const TAIL: usize = 10;
+const PREVIEW_SILENCE: usize = 11; // 176 ms, just beyond the retained tail
+const QUICK_SHORT: usize = 20; // 320 ms
+const QUICK_QUESTION: usize = 22; // 352 ms
+const QUICK_LONG: usize = 27; // 432 ms
+const MAX_FRAMES: usize = 28 * WAV_RATE as usize / FRAME;
+
+/// A recognition result can shorten only the pause that produced it.
+/// The audio thread never waits for the recognizer.
+#[derive(Clone)]
+pub struct PauseHint(Arc<AtomicUsize>);
+
+impl PauseHint {
+    pub fn recognized(&self, text: &str) {
+        let text = text.trim();
+        if text.ends_with([',', ':', ';', '—', '-', '…']) || text.ends_with("...") {
+            return;
+        }
+        let mut words = text
+            .split(|c: char| !c.is_alphabetic() && !c.is_numeric())
+            .filter(|word| !word.is_empty());
+        let Some(first) = words.next() else { return };
+        let last = words.next_back();
+        // Punctuation alone is unreliable on partial audio (e.g. "А если?").
+        const UNFINISHED: &str = "и но а или что чтобы если потому когда который которая которые \
+            как ну в во на из за с со к по для про не бы например значит это слушай";
+        const QUESTIONS: &str =
+            "как что кто где куда когда почему зачем сколько какой какая какие можно";
+        let ending = last.unwrap_or(first).to_lowercase();
+        if UNFINISHED.split_whitespace().any(|w| w == ending) {
+            return;
+        }
+        let start = first.to_lowercase();
+        let frames = if last.is_none() {
+            QUICK_SHORT
+        } else if text.ends_with('?') || QUESTIONS.split_whitespace().any(|w| w == start) {
+            QUICK_QUESTION
+        } else {
+            QUICK_LONG
+        };
+        self.0.store(frames, Ordering::Relaxed);
+    }
+}
+
+pub enum TurnEvent {
+    Start,
+    End(Vec<i16>),
+}
+
+#[derive(Default)]
+pub struct TurnDetector {
+    leading: VecDeque<[i16; FRAME]>,
+    current: Vec<i16>,
+    voiced: usize,
+    quiet: usize,
+    longest_pause: usize,
+    hint: Option<PauseHint>,
+}
+
+impl TurnDetector {
+    #[cfg(test)]
+    pub fn has_speech(&self) -> bool {
+        !self.current.is_empty() || self.voiced > 0
+    }
+
+    /// Start local recognition during the pause. The captured turn stays
+    /// open, and subsequent speech will change the final waveform.
+    pub fn preview(&mut self) -> Option<(&[i16], PauseHint)> {
+        if self.quiet != PREVIEW_SILENCE || self.hint.is_some() {
+            return None;
+        }
+        let hint = PauseHint(Arc::new(AtomicUsize::new(LONG_SILENCE)));
+        self.hint = Some(hint.clone());
+        let end = self.current.len() - (PREVIEW_SILENCE - TAIL) * FRAME;
+        Some((&self.current[..end], hint))
+    }
+
+    fn silence_limit(&self, duration: usize) -> usize {
+        let short = duration <= SHORT_TURN;
+        let normal = if short { SHORT_SILENCE } else { LONG_SILENCE };
+        let Some(hint) = &self.hint else {
+            return normal;
+        };
+        let suggested = hint.0.load(Ordering::Relaxed);
+        // Keep 50% headroom over the longest pause within this utterance.
+        suggested.max(self.longest_pause * 3 / 2).min(normal)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn finish_interrupted(&mut self) -> Option<Vec<i16>> {
+        let previous = std::mem::take(self);
+        if previous.current.is_empty() {
+            return None;
+        }
+        let mut samples = previous.current;
+        let trim = previous.quiet.saturating_sub(TAIL) * FRAME;
+        samples.truncate(samples.len() - trim);
+        samples.resize(samples.len().max(WAV_RATE as usize / 10), 0);
+        Some(samples)
+    }
+
+    pub fn push(&mut self, frame: [i16; FRAME], score: f32) -> Option<TurnEvent> {
+        if self.current.is_empty() {
+            if self.leading.len() == PREROLL {
+                self.leading.pop_front();
+            }
+            self.leading.push_back(frame);
+            self.voiced = if score >= 0.6 { self.voiced + 1 } else { 0 };
+            if self.voiced < ONSET {
+                return None;
+            }
+            self.current.extend(self.leading.drain(..).flatten());
+            return Some(TurnEvent::Start);
+        }
+
+        self.current.extend(frame);
+        if score >= 0.44 {
+            self.longest_pause = self.longest_pause.max(self.quiet);
+            self.hint = None;
+            self.quiet = 0;
+        } else {
+            self.quiet += 1;
+        }
+        let duration = self.current.len() / FRAME - self.quiet;
+        if self.quiet >= self.silence_limit(duration) || self.current.len() >= MAX_FRAMES * FRAME {
+            self.hint = None;
+            self.longest_pause = 0;
+            let trim = self.quiet.saturating_sub(TAIL) * FRAME;
+            self.current.truncate(self.current.len() - trim);
+            self.quiet = 0;
+            self.voiced = 0;
+            return Some(TurnEvent::End(std::mem::take(&mut self.current)));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_noise_and_internal_pause_do_not_end_a_turn() {
+        let mut detector = TurnDetector::default();
+        for _ in 0..ONSET - 1 {
+            assert!(detector.push([100; FRAME], 0.9).is_none());
+        }
+        assert!(detector.has_speech());
+        assert!(detector.push([0; FRAME], 0.1).is_none());
+        assert!(!detector.has_speech());
+        for _ in 0..ONSET - 1 {
+            assert!(detector.push([100; FRAME], 0.9).is_none());
+        }
+        assert!(matches!(
+            detector.push([100; FRAME], 0.9),
+            Some(TurnEvent::Start)
+        ));
+        for _ in 0..SHORT_SILENCE - 1 {
+            assert!(detector.push([0; FRAME], 0.2).is_none());
+        }
+        assert!(detector.push([100; FRAME], 0.52).is_none());
+        for _ in 0..SHORT_SILENCE - 1 {
+            assert!(detector.push([0; FRAME], 0.2).is_none());
+        }
+        let Some(TurnEvent::End(samples)) = detector.push([0; FRAME], 0.2) else {
+            panic!("expected the trailing pause to end the turn");
+        };
+        assert_eq!(samples.len(), (ONSET * 2 + SHORT_SILENCE + TAIL) * FRAME);
+        assert!(!detector.has_speech());
+    }
+
+    #[test]
+    fn releases_a_turn_after_512_ms_and_detects_a_continuation() {
+        let mut detector = TurnDetector::default();
+        for _ in 0..ONSET {
+            detector.push([100; FRAME], 0.9);
+        }
+        let frame_ms = FRAME * 1000 / WAV_RATE as usize;
+        for _ in 0..(512 / frame_ms) - 1 {
+            assert!(detector.push([0; FRAME], 0.1).is_none());
+        }
+        assert!(matches!(
+            detector.push([0; FRAME], 0.1),
+            Some(TurnEvent::End(_))
+        ));
+        for _ in 0..ONSET - 1 {
+            assert!(detector.push([100; FRAME], 0.9).is_none());
+            assert!(detector.has_speech());
+        }
+        assert!(matches!(
+            detector.push([100; FRAME], 0.9),
+            Some(TurnEvent::Start)
+        ));
+    }
+
+    #[test]
+    fn allows_a_736_ms_pause_after_a_longer_turn() {
+        let mut detector = TurnDetector::default();
+        for _ in 0..SHORT_TURN + 1 {
+            detector.push([100; FRAME], 0.9);
+        }
+        let frame_ms = FRAME * 1000 / WAV_RATE as usize;
+        for _ in 0..(736 / frame_ms) - 1 {
+            assert!(detector.push([0; FRAME], 0.1).is_none());
+        }
+        assert!(matches!(
+            detector.push([0; FRAME], 0.1),
+            Some(TurnEvent::End(_))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_interrupted_capture_returns_the_pending_turn_once() {
+        let mut detector = TurnDetector::default();
+        for _ in 0..ONSET {
+            detector.push([100; FRAME], 0.9);
+        }
+        let samples = detector.finish_interrupted().unwrap();
+        assert!(samples.len() >= WAV_RATE as usize / 10);
+        assert!(!detector.has_speech());
+        assert!(detector.finish_interrupted().is_none());
+    }
+
+    #[test]
+    fn preview_matches_only_a_completed_pause() {
+        for continued in [false, true] {
+            let mut detector = TurnDetector::default();
+            for _ in 0..ONSET {
+                detector.push([100; FRAME], 0.9);
+            }
+            for _ in 0..PREVIEW_SILENCE {
+                assert!(detector.push([0; FRAME], 0.1).is_none());
+            }
+            let preview = detector.preview().unwrap().0.to_vec();
+            if continued {
+                detector.push([200; FRAME], 0.9);
+                assert!(detector.preview().is_none());
+            }
+            let mut latest = preview.clone();
+            for _ in 0..SHORT_SILENCE {
+                if let Some(TurnEvent::End(samples)) = detector.push([0; FRAME], 0.1) {
+                    assert_eq!(samples == preview, !continued);
+                    assert_eq!(samples, latest);
+                    break;
+                }
+                if let Some((samples, _)) = detector.preview() {
+                    latest = samples.to_vec();
+                }
+            }
+            assert!(!detector.has_speech());
+        }
+    }
+
+    fn start_speaking(frames: usize) -> TurnDetector {
+        let mut detector = TurnDetector::default();
+        for _ in 0..frames {
+            detector.push([100; FRAME], 0.9);
+        }
+        detector
+    }
+
+    fn pause(detector: &mut TurnDetector, text: &str, frames: usize) -> Option<usize> {
+        for frame in 1..=frames {
+            if let Some(TurnEvent::End(_)) = detector.push([0; FRAME], 0.1) {
+                return Some(frame);
+            }
+            if let Some((_, hint)) = detector.preview() {
+                hint.recognized(text);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn fast_timing_requires_a_complete_preview() {
+        for (text, expected) in [
+            ("Сколько минут в часе", QUICK_QUESTION),
+            ("Уже утро?", QUICK_QUESTION),
+            ("Доброе утро", QUICK_LONG),
+            ("А если?", LONG_SILENCE),
+            ("Я думаю, что", LONG_SILENCE),
+            ("Пожалуйста, ", LONG_SILENCE),
+            ("", LONG_SILENCE),
+        ] {
+            let mut detector = start_speaking(SHORT_TURN + 1);
+            assert_eq!(
+                pause(&mut detector, text, LONG_SILENCE),
+                Some(expected),
+                "{text}"
+            );
+        }
+        let mut short = start_speaking(ONSET);
+        assert_eq!(
+            pause(&mut short, "Привет", SHORT_SILENCE),
+            Some(QUICK_SHORT)
+        );
+    }
+
+    #[test]
+    fn measured_pauses_allow_a_slow_speaker_to_continue() {
+        let mut detector = start_speaking(60);
+        // 416 and 592 ms pauses from a three-sentence voice sample.
+        assert_eq!(pause(&mut detector, "Доброе утро", 26), None);
+        for _ in 0..80 {
+            detector.push([100; FRAME], 0.9);
+        }
+        assert_eq!(pause(&mut detector, "Слышишь, как поют птицы?", 37), None);
+        detector.push([100; FRAME], 0.9);
+        assert_eq!(
+            pause(&mut detector, "Пойдём гулять", LONG_SILENCE),
+            Some(LONG_SILENCE)
+        );
+        assert_eq!(detector.longest_pause, 0);
+    }
+
+    #[test]
+    fn late_preview_cannot_end_a_different_pause() {
+        let mut detector = start_speaking(SHORT_TURN + 1);
+        for _ in 0..PREVIEW_SILENCE {
+            detector.push([0; FRAME], 0.1);
+        }
+        let (_, stale) = detector.preview().unwrap();
+        detector.push([100; FRAME], 0.9);
+        for _ in 0..PREVIEW_SILENCE {
+            detector.push([0; FRAME], 0.1);
+        }
+        let (_, current) = detector.preview().unwrap();
+        current.recognized("А если");
+        stale.recognized("Привет");
+        assert_eq!(
+            pause(&mut detector, "", LONG_SILENCE),
+            Some(LONG_SILENCE - PREVIEW_SILENCE)
+        );
+    }
+
+    #[test]
+    fn bounds_long_talk_without_a_pause() {
+        let mut detector = TurnDetector::default();
+        let mut ends = 0;
+        for _ in 0..MAX_FRAMES {
+            if let Some(TurnEvent::End(samples)) = detector.push([100; FRAME], 0.9) {
+                assert_eq!(samples.len(), MAX_FRAMES * FRAME);
+                ends += 1;
+            }
+        }
+        assert_eq!(ends, 1);
+    }
+}

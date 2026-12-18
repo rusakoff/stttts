@@ -1,6 +1,0 @@
-{
-  "identifier": "main-window",
-  "description": "Allows moving the main window from its title bar",
-  "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-start-dragging"]
-}

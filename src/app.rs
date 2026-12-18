@@ -1,0 +1,1655 @@
+use crate::profiles::{self, Profile, ProfileId, Sample};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use rune::{
+    AudioClip, AudioClipPlayer, AudioOutput, AudioOutputSpec, AudioOutputState, SampleFormat,
+    SecretInput, TextEdit, Tx, Waker,
+};
+use tokio::runtime::Runtime;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::engine::{Engine, Event, Events, Install, voice};
+use crate::go::{Message, Model, Role};
+use crate::sentences::{Sentences, is_english_text, take_passage};
+use crate::settings::{KeySource, Settings};
+use crate::speech::Voice;
+
+pub struct Chat {
+    pub id: Uuid,
+    pub messages: Vec<Message>,
+    pub draft: TextEdit,
+}
+
+impl Chat {
+    fn new() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            messages: Vec::new(),
+            draft: TextEdit::default(),
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.messages.first().map_or_else(
+            || "Разговор".into(),
+            |entry| {
+                entry
+                    .content
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(40)
+                    .collect()
+            },
+        )
+    }
+}
+
+pub struct Reply {
+    pub id: u32,
+    pub content: String,
+    pub partial: String,
+    live: bool,
+    task: JoinHandle<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LivePhase {
+    Starting,
+    Active,
+    Stopping,
+}
+
+pub struct Live {
+    pub id: u32,
+    pub phase: LivePhase,
+    pub talking: bool,
+    pub pending: usize,
+    #[cfg(target_os = "macos")]
+    system_echo_cancellation: bool,
+    input: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Recording {
+    Idle,
+    Starting,
+    Active { id: u32, at: Instant },
+    Recognizing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Connection,
+    Chat,
+    Voice,
+}
+
+pub struct SampleEditor {
+    pub name: TextEdit,
+    pub transcript: TextEdit,
+    pub wav: Vec<u8>,
+}
+
+pub struct Editor {
+    pub profile_message: String,
+    pub importing: Option<u32>,
+    pub sample: Option<SampleEditor>,
+    pub removing: Option<ProfileId>,
+    pub section: Section,
+    pub key: SecretInput,
+    pub model: TextEdit,
+    pub topic: TextEdit,
+    pub prompt: TextEdit,
+    pub values: Settings,
+}
+
+impl Editor {
+    fn new(values: &Settings, section: Section) -> Self {
+        Self {
+            section,
+            profile_message: String::new(),
+            importing: None,
+            sample: None,
+            removing: None,
+            key: SecretInput::default(),
+            model: TextEdit::new(&values.model),
+            topic: TextEdit::new(&values.topic),
+            prompt: TextEdit::new(&values.prompt),
+            values: values.clone(),
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            model: self
+                .model
+                .text
+                .trim()
+                .trim_start_matches("opencode-go/")
+                .into(),
+            topic: self.topic.text.clone(),
+            prompt: self.prompt.text.clone(),
+            ..self.values.clone()
+        }
+    }
+}
+
+enum Prepared {
+    Wav(Vec<u8>),
+    Stream(mpsc::Receiver<Vec<u8>>),
+}
+
+struct Playback {
+    id: u32,
+    voice: Voice,
+    live: bool,
+    cancelled: Arc<AtomicBool>,
+    sentences: Sentences,
+    queue: VecDeque<String>,
+    ready: VecDeque<Prepared>,
+    waiting_for_context: bool,
+    synthesizing: bool,
+    dispatching: bool,
+    active: Option<u32>,
+    clip: u32,
+    closed: bool,
+}
+
+pub struct State {
+    engine: Arc<Engine>,
+    runtime: Runtime,
+    events: Events,
+    inbox: mpsc::Receiver<Event>,
+    serial: u32,
+    pub settings: Settings,
+    pub editor: Option<Editor>,
+    pub key_source: KeySource,
+    pub loading_key: bool,
+    pub base_ready: bool,
+    pub silero_ready: bool,
+    pub openvoice_ready: bool,
+    pub kokoro_ready: bool,
+    pub kokoro_ru_ready: bool,
+    pub qwen_ready: bool,
+    pub profiles: Vec<Profile>,
+    pub qwen_ru_ready: bool,
+    pub installing: Option<Install>,
+    pub saving: bool,
+    pub checking: bool,
+    pub storing_key: bool,
+    pub fetching_models: bool,
+    pub models: Vec<Model>,
+    pub progress: String,
+    pub notice: String,
+    pub chats: Vec<Chat>,
+    pub active: usize,
+    pub reply: Option<Reply>,
+    pub live: Option<Live>,
+    pub recording: Recording,
+    pub palette: bool,
+    pub search: TextEdit,
+    playback: Option<Playback>,
+    pending_save: Option<Settings>,
+    record_clock: Option<JoinHandle<()>>,
+    last_go_activity: Option<Instant>,
+}
+
+impl State {
+    pub fn new() -> Self {
+        let engine =
+            Arc::new(Engine::new().expect("Не удалось открыть каталоги и сетевой клиент Эфира"));
+        let loaded = engine.store.load();
+        let notice = loaded.as_ref().err().cloned().unwrap_or_default();
+        let mut settings = loaded.unwrap_or_default();
+        let (events, inbox) = Events::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("Не удалось запустить фоновые задачи");
+        let key_source = KeySource::Missing;
+        let base_ready = engine.speech.ready();
+        let silero_ready = engine.speech.silero_ready();
+        let openvoice_ready = engine.speech.openvoice_ready();
+        let kokoro_ready = engine.speech.kokoro_ready();
+        let kokoro_ru_ready = engine.speech.kokoro_ru_ready();
+        let qwen_ready = engine.speech.qwen_ready();
+        let profiles = profiles::library(&engine.speech.profiles_dir());
+        if !profiles.iter().any(|p| p.id == settings.qwen_ru_profile) {
+            settings.qwen_ru_profile = profiles[0].id;
+        }
+        let qwen_ru_ready = engine.speech.qwen_ru_ready();
+        Self {
+            engine,
+            runtime,
+            events,
+            inbox,
+            settings,
+            notice,
+            base_ready,
+            silero_ready,
+            openvoice_ready,
+            kokoro_ready,
+            kokoro_ru_ready,
+            qwen_ready,
+            profiles,
+            qwen_ru_ready,
+            key_source,
+            loading_key: true,
+            serial: 0,
+            editor: None,
+            installing: None,
+            saving: false,
+            checking: false,
+            storing_key: false,
+            fetching_models: false,
+            models: Vec::new(),
+            progress: String::new(),
+            chats: vec![Chat::new()],
+            active: 0,
+            reply: None,
+            live: None,
+            recording: Recording::Idle,
+            palette: false,
+            search: TextEdit::default(),
+            playback: None,
+            pending_save: None,
+            record_clock: None,
+            last_go_activity: None,
+        }
+    }
+
+    pub fn setup(&mut self, wake: Waker) {
+        self.events.bind(wake);
+        let selected = voice(&self.settings);
+        if matches!(selected, Voice::QwenRu(_) | Voice::Silero { .. }) && self.voice_ready(selected)
+        {
+            self.warm(selected);
+        }
+        if self.loading_key {
+            let engine = Arc::clone(&self.engine);
+            let events = self.events.clone();
+            self.runtime.spawn_blocking(move || {
+                events.send(Event::KeySource(engine.store.key_source()));
+            });
+        }
+        if cfg!(windows) && !self.base_ready {
+            self.install(Install::Base);
+        }
+    }
+
+    fn id(&mut self) -> u32 {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .expect("Исчерпаны номера событий");
+        self.serial
+    }
+
+    pub fn chat(&self) -> &Chat {
+        &self.chats[self.active]
+    }
+    pub fn chat_mut(&mut self) -> &mut Chat {
+        &mut self.chats[self.active]
+    }
+    pub fn busy(&self) -> bool {
+        self.live.is_some() || self.reply.is_some() || !matches!(self.recording, Recording::Idle)
+    }
+    pub fn can_edit(&self) -> bool {
+        !self.busy()
+    }
+    pub fn can_send(&self) -> bool {
+        self.can_edit()
+            && self.key_source != KeySource::Missing
+            && !self.chat().draft.text.trim().is_empty()
+    }
+    pub fn voice_ready(&self, selected: Voice) -> bool {
+        match selected {
+            Voice::HOST => self.openvoice_ready,
+            Voice::Silero { .. } => self.silero_ready,
+            Voice::Vosk { .. } => self.base_ready,
+            Voice::Kokoro => self.kokoro_ready,
+            Voice::KokoroRu { .. } => self.kokoro_ru_ready,
+            Voice::Qwen { .. } => self.qwen_ready,
+            Voice::QwenRu(id) => self.qwen_ru_ready && self.profiles.iter().any(|p| p.id == id),
+        }
+    }
+    pub fn current_voice_ready(&self) -> bool {
+        self.voice_ready(voice(&self.settings))
+    }
+    pub fn playing(&self) -> bool {
+        self.playback.is_some()
+    }
+    pub fn can_live(&self) -> bool {
+        match &self.live {
+            Some(live) => live.phase == LivePhase::Active,
+            None => {
+                self.can_edit()
+                    && self.key_source != KeySource::Missing
+                    && self.base_ready
+                    && self.current_voice_ready()
+            }
+        }
+    }
+
+    pub fn new_chat(&mut self) {
+        if self.busy() {
+            return;
+        }
+        self.stop_playback();
+        self.chats.push(Chat::new());
+        self.active = self.chats.len() - 1;
+        self.notice.clear();
+    }
+
+    pub fn select_chat(&mut self, id: Uuid) {
+        if self.busy() || self.chat().id == id {
+            return;
+        }
+        if let Some(position) = self.chats.iter().position(|chat| chat.id == id) {
+            self.stop_playback();
+            self.active = position;
+            self.notice.clear();
+        }
+    }
+
+    pub fn close_chat(&mut self, id: Uuid) {
+        if self.busy() {
+            return;
+        }
+        let Some(position) = self.chats.iter().position(|chat| chat.id == id) else {
+            return;
+        };
+        if position == self.active {
+            self.stop_playback();
+        }
+        self.chats.remove(position);
+        if self.chats.is_empty() {
+            self.chats.push(Chat::new());
+        }
+        if position < self.active {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.chats.len() - 1);
+    }
+
+    pub fn open_settings(&mut self, section: Section) {
+        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
+            return;
+        }
+        self.palette = false;
+        self.notice.clear();
+        self.editor = Some(Editor::new(&self.settings, section));
+    }
+
+    pub fn close_settings(&mut self) {
+        if self.saving {
+            return;
+        }
+        self.stop_playback();
+        self.notice.clear();
+        self.editor = None;
+        // A preview can have released Qwen or switched the reference. Restore
+        // the saved voice before the next reply, even after cancelling edits.
+        let selected = voice(&self.settings);
+        if matches!(selected, Voice::QwenRu(_)) && self.voice_ready(selected) {
+            self.warm(selected);
+        }
+    }
+
+    pub fn previewing(&self, profile: ProfileId) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|p| p.voice == Voice::QwenRu(profile))
+    }
+
+    pub fn import_voice(&mut self, path: std::path::PathBuf) {
+        self.stop_playback();
+        let id = self.id();
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        editor.importing = Some(id);
+        editor.removing = None;
+        editor.profile_message.clear();
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            events.send(Event::SamplePrepared(
+                id,
+                profiles::prepare(&path, &engine.speech),
+            ));
+        });
+    }
+
+    pub fn audition_sample(&mut self) {
+        if self.playing() {
+            self.stop_playback();
+            return;
+        }
+        let Some(editor) = &self.editor else { return };
+        let Some(sample) = &editor.sample else { return };
+        let wav = sample.wav.clone();
+        let selected = voice(&editor.values);
+        let id = self.id();
+        self.begin_playback(id, selected, false, Some(wav));
+        self.pump();
+    }
+
+    pub fn add_sample(&mut self) {
+        self.stop_playback();
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let Some(draft) = &editor.sample else { return };
+        let sample = Sample {
+            name: draft.name.text.clone(),
+            transcript: draft.transcript.text.clone(),
+            wav: draft.wav.clone(),
+        };
+        let root = self.engine.speech.profiles_dir();
+        match profiles::save(&root, &sample) {
+            Ok(id) => {
+                self.profiles = profiles::library(&root);
+                editor.values.qwen_ru_profile = id;
+                editor.sample = None;
+                editor.profile_message =
+                    "Голос добавлен. Нажмите «Сохранить», чтобы использовать его в разговоре."
+                        .into();
+            }
+            Err(message) => editor.profile_message = message,
+        }
+    }
+
+    pub fn remove_profile(&mut self, id: ProfileId) {
+        if self.saving {
+            return;
+        }
+        self.stop_playback();
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if voice(&self.settings) == Voice::QwenRu(id) {
+            editor.profile_message = "Сначала выберите другой голос и сохраните настройки.".into();
+            return;
+        }
+        if editor.removing != Some(id) {
+            editor.removing = Some(id);
+            editor.profile_message.clear();
+            return;
+        }
+        editor.removing = None;
+        let root = self.engine.speech.profiles_dir();
+        match profiles::remove(&root, id) {
+            Ok(()) => {
+                self.profiles = profiles::library(&root);
+                if self.settings.qwen_ru_profile == id {
+                    self.settings.qwen_ru_profile = self.profiles[0].id;
+                }
+                if editor.values.qwen_ru_profile == id {
+                    editor.values.qwen_ru_profile = self.settings.qwen_ru_profile;
+                }
+                editor.profile_message =
+                    "Голос удалён из библиотеки. Исходный файл сохранён.".into();
+            }
+            Err(message) => editor.profile_message = message,
+        }
+    }
+
+    pub fn save_settings(&mut self) {
+        if self.saving || self.installing.is_some() {
+            return;
+        }
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let settings = editor.settings();
+        if settings.model.is_empty() {
+            editor.section = Section::Chat;
+            self.notice = "Укажите ID модели OpenCode Go.".into();
+            return;
+        }
+        let missing = match voice(&settings) {
+            Voice::HOST if !self.openvoice_ready => Some(Install::OpenVoice),
+            Voice::Silero { .. } if !self.silero_ready => Some(Install::Silero),
+            Voice::KokoroRu { .. } if !self.kokoro_ru_ready => Some(Install::KokoroRu),
+            Voice::QwenRu(_) if !self.qwen_ru_ready => Some(Install::QwenRu),
+            Voice::Qwen { .. } if !self.qwen_ready => Some(Install::Qwen),
+            _ => None,
+        };
+        if let Some(kind) = missing {
+            editor.section = Section::Voice;
+            self.pending_save = Some(settings);
+            self.install(kind);
+            self.saving = true;
+        } else {
+            self.save(settings);
+        }
+    }
+
+    fn save(&mut self, settings: Settings) {
+        self.saving = true;
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = engine
+                .store
+                .save(settings)
+                .and_then(|()| engine.store.load());
+            events.send(Event::Saved(result));
+        });
+    }
+
+    pub fn save_key(&mut self, clear: bool) {
+        if self.storing_key {
+            return;
+        }
+        let Some(editor) = &self.editor else { return };
+        let key = if clear {
+            None
+        } else {
+            let key = editor.key.expose_secret(|key| key.trim().to_owned());
+            if key.is_empty() {
+                return;
+            }
+            Some(key)
+        };
+        self.storing_key = true;
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = engine
+                .store
+                .set_key(key)
+                .map(|()| engine.store.key_source());
+            events.send(Event::Key(result));
+        });
+    }
+
+    pub fn check_go(&mut self) {
+        if self.checking || self.key_source == KeySource::Missing {
+            return;
+        }
+        self.checking = true;
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            events.send(Event::Usage(engine.usage().await));
+        });
+    }
+
+    pub fn fetch_models(&mut self) {
+        if self.fetching_models {
+            return;
+        }
+        self.fetching_models = true;
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            events.send(Event::Models(engine.models().await));
+        });
+    }
+
+    pub fn install(&mut self, kind: Install) {
+        if self.installing.is_some() {
+            return;
+        }
+        self.installing = Some(kind);
+        self.progress = "Подготавливаем установку…".into();
+        self.notice.clear();
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = engine.install(kind, &events);
+            events.send(Event::Installed(kind, result));
+        });
+    }
+
+    pub fn send(&mut self, tx: &mut Tx) {
+        if !self.can_send() {
+            return;
+        }
+        let text = self.chat().draft.text.trim().to_owned();
+        if text.chars().count() > 12_000 {
+            self.notice = "Сократите сообщение до 12 000 символов.".into();
+            return;
+        }
+        self.request(text, false);
+        tx.scroll_to_bottom_instant("messages");
+    }
+
+    fn request(&mut self, text: String, live: bool) {
+        self.cancel_reply();
+        self.notice.clear();
+        let id = self.id();
+        let mut history: Vec<_> = self
+            .chat()
+            .messages
+            .iter()
+            .rev()
+            .take(12)
+            .rev()
+            .map(|m| Message {
+                role: m.role,
+                content: m.content.chars().take(12_000).collect(),
+            })
+            .collect();
+        history.push(Message {
+            role: Role::User,
+            content: text.clone(),
+        });
+        let mut settings = self.settings.clone();
+        if live {
+            settings.prompt.push_str(concat!(
+                "\n\nВ живом разговоре по возможности начни ответ с законченного предложения по существу длиной до семи слов. ",
+                "Говори разговорными фразами, без вводных похвал и пересказа вопроса. Если нужно, добавь подробности.",
+            ));
+        }
+        let task = self.engine.reply(
+            self.runtime.handle(),
+            self.events.clone(),
+            id,
+            self.chat().id,
+            settings,
+            history,
+        );
+        self.reply = Some(Reply {
+            id,
+            content: text,
+            partial: String::new(),
+            live,
+            task,
+        });
+        if live || self.settings.auto_speak {
+            self.begin_playback(id, voice(&self.settings), live, None);
+        }
+    }
+
+    fn cancel_reply(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            reply.task.abort();
+        }
+        self.stop_playback();
+    }
+
+    fn save_reply(&mut self, reply: Reply, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.chat_mut().messages.extend([
+            Message {
+                role: Role::User,
+                content: reply.content,
+            },
+            Message {
+                role: Role::Assistant,
+                content: text.trim().into(),
+            },
+        ]);
+        if reply.live {
+            self.accept_live();
+        } else {
+            self.chat_mut().draft.clear();
+        }
+    }
+
+    pub fn replay(&mut self, text: &str, selected: Voice) {
+        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
+            return;
+        }
+        let id = self.id();
+        self.begin_playback(id, selected, false, None);
+        self.enqueue(id, text, true);
+        self.pump();
+    }
+
+    fn begin_playback(&mut self, id: u32, selected: Voice, live: bool, sample: Option<Vec<u8>>) {
+        self.stop_playback();
+        if sample.is_none() && !self.voice_ready(selected) && !self.kokoro_ready {
+            return;
+        }
+        let preview = sample.is_some();
+        self.playback = Some(Playback {
+            id,
+            voice: selected,
+            live,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            sentences: match selected {
+                Voice::QwenRu(_) | Voice::Silero { .. } => Sentences::conversational(),
+                Voice::Vosk { .. } | Voice::Kokoro if live => Sentences::live(),
+                _ => Sentences::default(),
+            },
+            queue: VecDeque::new(),
+            ready: sample.into_iter().map(Prepared::Wav).collect(),
+            waiting_for_context: false,
+            synthesizing: false,
+            dispatching: false,
+            active: None,
+            clip: 0,
+            closed: preview,
+        });
+        if live {
+            #[cfg(target_os = "macos")]
+            let held = self.engine.voice_io.hold_input(id);
+            #[cfg(not(target_os = "macos"))]
+            let held = self.engine.microphone.set_live_muted(true).map(drop);
+            if let Err(error) = held {
+                self.stop_live();
+                self.notice = error;
+            }
+        } else if !preview {
+            self.warm_playback(selected);
+        }
+    }
+
+    fn warm_playback(&self, voice: Voice) {
+        if self.voice_ready(voice) {
+            self.warm(voice);
+        }
+        if self.kokoro_ready && voice != Voice::Kokoro {
+            self.warm(Voice::Kokoro);
+        }
+    }
+
+    pub fn warm(&self, voice: Voice) {
+        let engine = Arc::clone(&self.engine);
+        self.runtime.spawn_blocking(move || {
+            let _ = engine.speech.warm_voice(voice);
+        });
+    }
+
+    fn enqueue(&mut self, id: u32, text: &str, final_delta: bool) {
+        if let Some(audio) = self
+            .playback
+            .as_mut()
+            .filter(|audio| audio.id == id && !audio.closed)
+        {
+            let opening = matches!(audio.voice, Voice::QwenRu(_))
+                && audio.clip == 0
+                && !audio.synthesizing
+                && audio.ready.is_empty()
+                && audio.queue.is_empty();
+            audio.queue.extend(audio.sentences.push(text, final_delta));
+            audio.closed = final_delta;
+            if opening && !final_delta && !audio.queue.is_empty() {
+                audio.waiting_for_context = true;
+                let events = self.events.clone();
+                self.runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    events.send(Event::OpeningReady(id));
+                });
+            }
+        }
+    }
+
+    pub fn stop_playback(&mut self) {
+        let Some(playback) = self.playback.take() else {
+            return;
+        };
+        playback.cancelled.store(true, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        if playback.live {
+            let _ = self.engine.voice_io.stop_audio(playback.id);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if playback.live {
+            let _ = self.engine.microphone.set_live_muted(false);
+        }
+    }
+
+    fn pump(&mut self) {
+        let Some(audio) = &mut self.playback else {
+            return;
+        };
+        if audio.live
+            && self.live.as_ref().is_none_or(|live| {
+                live.pending > 0 || live.talking || live.phase != LivePhase::Active
+            })
+        {
+            return;
+        }
+
+        if audio.active.is_none() && !audio.dispatching && !audio.ready.is_empty() {
+            audio.clip += 1;
+            let clip = audio.clip;
+            let id = audio.id;
+            let live = audio.live;
+            let cancelled = Arc::clone(&audio.cancelled);
+            let prepared = audio.ready.pop_front().unwrap();
+            let engine = Arc::clone(&self.engine);
+            let events = self.events.clone();
+            audio.active = Some(clip);
+            audio.dispatching = true;
+            self.runtime.spawn_blocking(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let wav = match prepared {
+                    Prepared::Stream(parts) => {
+                        play_stream(parts, &cancelled, id, clip, &events);
+                        return;
+                    }
+                    Prepared::Wav(wav) => wav,
+                };
+                #[cfg(target_os = "macos")]
+                if live {
+                    let result = engine.voice_io.queue(id, clip, wav).and_then(|queued| {
+                        queued
+                            .then_some(())
+                            .ok_or_else(|| "Воспроизведение остановлено.".to_owned())
+                    });
+                    events.send(Event::Playing(id, result));
+                    return;
+                }
+                let _ = (engine, live);
+                play_clip(&wav, &cancelled, id, clip, &events);
+            });
+        }
+
+        // Use the time left in a long passage to prepare the one after a
+        // short clip too. Keep the queue bounded for interrupted replies.
+        let ahead = if matches!(audio.voice, Voice::QwenRu(_)) {
+            2
+        } else {
+            1
+        };
+        if audio.ready.len() < ahead && !audio.synthesizing {
+            let next = if matches!(audio.voice, Voice::QwenRu(_) | Voice::Silero { .. }) {
+                take_passage(
+                    &mut audio.queue,
+                    self.kokoro_ready,
+                    audio.waiting_for_context && !audio.closed,
+                )
+            } else {
+                audio.queue.pop_front()
+            };
+            if let Some(text) = next {
+                audio.waiting_for_context = false;
+                let engine = Arc::clone(&self.engine);
+                let events = self.events.clone();
+                let id = audio.id;
+                let voice = if self.kokoro_ready && is_english_text(&text) {
+                    Voice::Kokoro
+                } else {
+                    audio.voice
+                };
+                let cancelled = Arc::clone(&audio.cancelled);
+                audio.synthesizing = true;
+                self.runtime.spawn_blocking(move || {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let result = if voice.streams() {
+                        let (sender, receiver) = mpsc::channel();
+                        // Open the output while the worker decodes the first samples.
+                        if !events.send(Event::StreamStarted(id, receiver)) {
+                            return;
+                        }
+                        engine
+                            .speech
+                            .stream_voice(voice, &text, |pcm| {
+                                !cancelled.load(Ordering::Acquire) && sender.send(pcm).is_ok()
+                            })
+                            .map(|()| None)
+                    } else {
+                        engine.speech.synthesize(&text, voice).map(Some)
+                    };
+                    events.send(Event::Synthesized(id, result));
+                });
+            } else if audio.closed
+                && audio.ready.is_empty()
+                && audio.active.is_none()
+                && !audio.dispatching
+            {
+                let live = audio.live;
+                self.stop_playback();
+                if live {
+                    self.accept_live();
+                }
+            }
+        }
+    }
+
+    pub fn toggle_record(&mut self) {
+        match self.recording {
+            Recording::Active { .. } => self.finish_record(),
+            Recording::Idle if self.can_edit() && self.base_ready => {
+                self.stop_playback();
+                self.notice.clear();
+                self.recording = Recording::Starting;
+                let engine = Arc::clone(&self.engine);
+                let events = self.events.clone();
+                self.runtime.spawn_blocking(move || {
+                    events.send(Event::RecordingStarted(engine.microphone.start()));
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_record(&mut self) {
+        if let Some(clock) = self.record_clock.take() {
+            clock.abort();
+        }
+        self.recording = Recording::Recognizing;
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            let text = engine
+                .microphone
+                .stop()
+                .and_then(|wav| engine.speech.transcribe(wav));
+            events.send(Event::Recorded(text));
+        });
+    }
+
+    pub fn record_level(&self) -> f32 {
+        self.engine.microphone.level()
+    }
+
+    // Hide DNS and TLS setup behind microphone startup or speech after a long pause.
+    // Never block a real request on this best-effort connection.
+    fn prepare_live_connection(&mut self) {
+        if !self.settings.fast_chat()
+            || self
+                .last_go_activity
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.last_go_activity = Some(Instant::now());
+        let engine = Arc::clone(&self.engine);
+        self.runtime.spawn(async move { engine.preconnect().await });
+    }
+
+    pub fn toggle_live(&mut self) {
+        if !self.can_live() {
+            return;
+        }
+        if self.live.is_some() {
+            self.stop_live();
+            return;
+        }
+        self.stop_playback();
+        self.notice.clear();
+        let id = self.id();
+        self.prepare_live_connection();
+        let quick = self.settings.fast_chat();
+        self.live = Some(Live {
+            id,
+            phase: LivePhase::Starting,
+            talking: false,
+            pending: 0,
+            #[cfg(target_os = "macos")]
+            system_echo_cancellation: true,
+            input: String::new(),
+        });
+        self.warm_playback(voice(&self.settings));
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            events.send(Event::LiveStarted(
+                id,
+                engine.start_live(id, events.clone(), quick),
+            ));
+        });
+    }
+
+    fn stop_live(&mut self) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if live.phase == LivePhase::Stopping {
+            return;
+        }
+        live.phase = LivePhase::Stopping;
+        let id = live.id;
+        let draft = std::mem::take(&mut live.input);
+        if let Some(reply) = self.reply.take() {
+            reply.task.abort();
+            if draft.is_empty() && !reply.partial.trim().is_empty() {
+                let partial = reply.partial.clone();
+                self.save_reply(reply, partial);
+            }
+        }
+        if !draft.is_empty() {
+            self.append_draft(draft);
+        }
+        self.stop_playback();
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            events.send(Event::LiveStopped(id, engine.stop_live()));
+        });
+    }
+
+    fn append_draft(&mut self, text: String) {
+        let draft = &mut self.chat_mut().draft;
+        let combined = [draft.text.trim(), text.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        *draft = TextEdit::new(combined.chars().take(12_000).collect::<String>());
+    }
+
+    fn matching_live(&mut self, id: u32) -> Option<&mut Live> {
+        self.live
+            .as_mut()
+            .filter(|live| live.id == id && live.phase != LivePhase::Stopping)
+    }
+
+    fn accept_live(&mut self) {
+        if let Some(live) = &mut self.live {
+            live.input.clear();
+        }
+    }
+
+    pub fn status(&self) -> String {
+        match self.recording {
+            Recording::Idle => (),
+            Recording::Starting => return "Запускаем микрофон…".into(),
+            Recording::Active { at, .. } => {
+                return format!("Запись · 00:{:02}", at.elapsed().as_secs().min(30));
+            }
+            Recording::Recognizing => return "Распознаём запись…".into(),
+        }
+        if self.installing.is_some() {
+            return self.progress.clone();
+        }
+        if let Some(live) = &self.live {
+            return match live.phase {
+                LivePhase::Starting => "Включаем микрофон…",
+                LivePhase::Stopping => "Выключаем микрофон…",
+                LivePhase::Active if live.talking => "Слушаю вашу реплику…",
+                LivePhase::Active if live.pending > 0 => "Распознаём вашу реплику…",
+                LivePhase::Active if self.playback.as_ref().is_some_and(|p| p.active.is_some()) => {
+                    "Говорю. Микрофон на паузе."
+                }
+                LivePhase::Active if self.playing() => "Готовлю ответ. Микрофон на паузе.",
+                #[cfg(target_os = "macos")]
+                LivePhase::Active if !live.system_echo_cancellation => {
+                    "Слушаю. Работает программное эхоподавление."
+                }
+                LivePhase::Active => "Слушаю. Реплика отправится после паузы.",
+            }
+            .into();
+        }
+        if self.playing() {
+            return "Озвучиваем ответ…".into();
+        }
+        String::new()
+    }
+
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.inbox.try_recv() {
+            self.handle(event, tx);
+            changed = true;
+        }
+        if changed {
+            self.pump();
+        }
+        changed
+    }
+
+    fn handle(&mut self, event: Event, tx: &mut Tx) {
+        match event {
+            Event::Models(result) => {
+                self.fetching_models = false;
+                match result {
+                    Ok(models) => self.models = models,
+                    Err(error) => self.notice = error,
+                }
+            }
+            Event::Usage(result) => {
+                self.checking = false;
+                self.notice = result.map_or_else(
+                    |error| error,
+                    |result| {
+                        format!(
+                            "Использование OpenCode Go · 5 часов {}% · неделя {}% · месяц {}%",
+                            result.usage.rolling.percent,
+                            result.usage.weekly.percent,
+                            result.usage.monthly.percent
+                        )
+                    },
+                );
+            }
+            Event::KeySource(source) => {
+                if self.loading_key {
+                    self.key_source = source;
+                }
+                self.loading_key = false;
+            }
+            Event::Key(result) => {
+                self.loading_key = false;
+                self.storing_key = false;
+                match result {
+                    Ok(source) => {
+                        self.key_source = source;
+                        if let Some(editor) = &mut self.editor {
+                            editor.key = SecretInput::default();
+                        }
+                        self.notice = "Источник ключа обновлён.".into();
+                    }
+                    Err(error) => self.notice = error,
+                }
+            }
+            Event::SamplePrepared(id, result) => {
+                if let Some(editor) = self.editor.as_mut().filter(|e| e.importing == Some(id)) {
+                    editor.importing = None;
+                    match result {
+                        Ok(sample) => {
+                            editor.sample = Some(SampleEditor {
+                                name: TextEdit::new(sample.name),
+                                transcript: TextEdit::new(sample.transcript),
+                                wav: sample.wav,
+                            });
+                        }
+                        Err(message) => editor.profile_message = message,
+                    }
+                }
+            }
+            Event::Saved(result) => {
+                self.saving = false;
+                match result {
+                    Ok(settings) => {
+                        self.settings = settings;
+                        self.close_settings();
+                        let selected = voice(&self.settings);
+                        if !matches!(selected, Voice::QwenRu(_)) && self.voice_ready(selected) {
+                            self.warm(selected);
+                        }
+                    }
+                    Err(error) => self.notice = error,
+                }
+            }
+            Event::InstallProgress(kind, progress) if self.installing == Some(kind) => {
+                let label = match progress.stage.as_str() {
+                    "gigaam" => "Скачиваем GigaAM RU",
+                    "vosk" => "Скачиваем Vosk TTS",
+                    "silero" => "Скачиваем Silero TTS",
+                    "openvoice" => "Скачиваем OpenVoice для «Ведущего»",
+                    "openvoice_check" => "Проверяем голос «Ведущий»",
+                    "kokoro" => "Скачиваем Kokoro",
+                    "kokoro-ru" => "Скачиваем Kokoro RU и RUAccent",
+                    "ruaccent" => "Скачиваем словари и модели ударений",
+                    "qwen-ru" => "Скачиваем Qwen RU и RUAccent",
+                    "qwen-ru_check" => "Проверяем голос из записи",
+                    "qwen" => "Скачиваем Qwen3-TTS",
+                    "kokoro-ru_check" => "Проверяем голоса Kokoro RU",
+                    "qwen_check" => "Проверяем голос Qwen3-TTS",
+                    "unpack" => "Распаковываем модель",
+                    "silero_check" => "Проверяем голос Silero",
+                    "kokoro_check" => "Проверяем голос Kokoro",
+                    "ready" => "Модели установлены",
+                    _ => "Устанавливаем голосовые библиотеки",
+                };
+                self.progress = progress
+                    .percent
+                    .map_or_else(|| format!("{label}…"), |p| format!("{label} · {p}%"));
+            }
+            Event::Installed(kind, result) if self.installing == Some(kind) => {
+                self.installing = None;
+                match result {
+                    Ok(()) => {
+                        self.base_ready = self.engine.speech.ready();
+                        self.silero_ready = self.engine.speech.silero_ready();
+                        self.openvoice_ready = self.engine.speech.openvoice_ready();
+                        self.kokoro_ready = self.engine.speech.kokoro_ready();
+                        self.kokoro_ru_ready = self.engine.speech.kokoro_ru_ready();
+                        self.qwen_ready = self.engine.speech.qwen_ready();
+                        self.qwen_ru_ready = self.engine.speech.qwen_ru_ready();
+                        if kind == Install::Kokoro && self.kokoro_ready {
+                            self.warm(Voice::Kokoro);
+                        }
+                        self.notice = "Модели установлены.".into();
+                        if let Some(settings) = self.pending_save.take() {
+                            self.save(settings);
+                        }
+                    }
+                    Err(error) => {
+                        self.pending_save = None;
+                        self.saving = false;
+                        self.notice = error;
+                    }
+                }
+            }
+            Event::Delta(id, text) => {
+                if let Some(reply) = self.reply.as_mut().filter(|reply| reply.id == id) {
+                    reply.partial.push_str(&text);
+                    self.enqueue(id, &text, false);
+                }
+            }
+            Event::Reply(id, result) if self.reply.as_ref().is_some_and(|reply| reply.id == id) => {
+                let reply = self.reply.take().unwrap();
+                match result {
+                    Ok(answer) => {
+                        self.last_go_activity = Some(Instant::now());
+                        if let Some(suffix) = answer.strip_prefix(&reply.partial) {
+                            self.enqueue(id, suffix, true);
+                        } else {
+                            self.enqueue(id, "", true);
+                        }
+                        self.save_reply(reply, answer);
+                    }
+                    Err(error) => {
+                        let partial = reply.partial.clone();
+                        self.save_reply(reply, partial);
+                        self.enqueue(id, "", true);
+                        self.notice = error;
+                    }
+                }
+            }
+            Event::OpeningReady(id) => {
+                if let Some(audio) = self.playback.as_mut().filter(|p| p.id == id) {
+                    audio.waiting_for_context = false;
+                }
+            }
+            Event::StreamStarted(id, parts) => {
+                if let Some(audio) = self.playback.as_mut().filter(|p| p.id == id) {
+                    audio.ready.push_back(Prepared::Stream(parts));
+                }
+            }
+            Event::Synthesized(id, result)
+                if self.playback.as_ref().is_some_and(|p| p.id == id) =>
+            {
+                match result {
+                    Ok(wav) => {
+                        let audio = self.playback.as_mut().unwrap();
+                        audio.synthesizing = false;
+                        if let Some(wav) = wav {
+                            audio.ready.push_back(Prepared::Wav(wav));
+                        }
+                    }
+                    Err(error) => {
+                        // Let the current clip and any already prepared audio finish.
+                        let audio = self.playback.as_mut().unwrap();
+                        audio.synthesizing = false;
+                        audio.queue.clear();
+                        audio.closed = true;
+                        self.notice = error;
+                    }
+                }
+            }
+            Event::Playing(id, result) if self.playback.as_ref().is_some_and(|p| p.id == id) => {
+                let audio = self.playback.as_mut().unwrap();
+                audio.dispatching = false;
+                match result {
+                    Ok(()) => {
+                        if audio.live {
+                            self.accept_live();
+                        }
+                    }
+                    Err(error) => {
+                        self.stop_playback();
+                        self.notice = error;
+                    }
+                }
+            }
+            Event::Played(id, clip) => {
+                if let Some(audio) = self
+                    .playback
+                    .as_mut()
+                    .filter(|p| p.id == id && p.active == Some(clip))
+                {
+                    audio.active = None;
+                    audio.dispatching = false;
+                }
+            }
+            Event::LiveStarted(id, result) if self.matching_live(id).is_some() => match result {
+                Ok(()) => {
+                    self.live.as_mut().unwrap().phase = LivePhase::Active;
+                }
+                Err(error) => {
+                    self.live = None;
+                    self.notice = error;
+                }
+            },
+            Event::LiveStopped(id, result)
+                if self.live.as_ref().is_some_and(|live| live.id == id) =>
+            {
+                self.live = None;
+                if let Err(error) = result {
+                    self.notice = error;
+                }
+            }
+            // Ignore any input already in flight when we locked the microphone.
+            Event::SpeechStart(_) | Event::Recognizing(_) | Event::Transcript(_, _)
+                if self.playback.as_ref().is_some_and(|p| p.live) => {}
+            Event::SpeechStart(id) => {
+                if let Some(live) = self.matching_live(id) {
+                    live.talking = true;
+                    live.pending += 1;
+                    self.prepare_live_connection();
+                    if self.settings.fast_chat() {
+                        if let Voice::QwenRu(profile) = voice(&self.settings) {
+                            let engine = Arc::clone(&self.engine);
+                            self.runtime
+                                .spawn_blocking(move || engine.speech.prepare_turn(profile));
+                        }
+                    }
+                }
+            }
+            Event::Recognizing(id) => {
+                if let Some(live) = self.matching_live(id) {
+                    live.talking = false;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::SystemEchoCancellation(id, enabled) => {
+                if let Some(live) = self.matching_live(id) {
+                    live.system_echo_cancellation = enabled;
+                }
+            }
+            Event::Transcript(id, result) => {
+                if let Some(live) = self.matching_live(id).filter(|live| live.pending > 0) {
+                    live.pending -= 1;
+                    match result {
+                        Ok(text) if !text.trim().is_empty() => {
+                            live.talking = false;
+                            live.pending = 0;
+                            let turn: String = text.trim().chars().take(12_000).collect();
+                            live.input.clone_from(&turn);
+                            self.request(turn, true);
+                        }
+                        Ok(_) => (),
+                        Err(error) => self.notice = error,
+                    }
+                }
+            }
+            Event::LiveError(id, error) if self.matching_live(id).is_some() => {
+                self.stop_live();
+                self.notice = error;
+            }
+            Event::RecordingStarted(result) => match result {
+                Ok(()) => {
+                    let id = self.id();
+                    self.recording = Recording::Active {
+                        id,
+                        at: Instant::now(),
+                    };
+                    let events = self.events.clone();
+                    self.record_clock = Some(self.runtime.spawn(async move {
+                        for _ in 0..150 {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            if !events.send(Event::RecordingTick(id)) {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(error) => {
+                    self.recording = Recording::Idle;
+                    self.notice = error;
+                }
+            },
+            Event::RecordingTick(id) => {
+                if matches!(self.recording, Recording::Active {id: current, at} if current == id && at.elapsed() >= Duration::from_secs(30))
+                {
+                    self.finish_record();
+                }
+            }
+            Event::Recorded(result) => {
+                self.recording = Recording::Idle;
+                match result {
+                    Ok(text) if !text.trim().is_empty() => {
+                        self.append_draft(text);
+                        tx.focus("composer", false);
+                    }
+                    Ok(_) => {
+                        self.notice =
+                            "Речь не распознана. Попробуйте записать реплику ещё раз.".into()
+                    }
+                    Err(error) => self.notice = error,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn example(&mut self) {
+        self.chat_mut().messages = vec![
+            Message { role: Role::User, content: "Что такое живой разговор?".into() },
+            Message { role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЕсли хотите уточнить вопрос, начните говорить прямо во время ответа.".into() },
+            Message { role: Role::User, content: "Тогда расскажи про локальные голоса.".into() },
+        ];
+        self.chat_mut().draft = TextEdit::new("Как выбрать голос для разговора?");
+        self.key_source = KeySource::File;
+        self.loading_key = false;
+        self.base_ready = true;
+        self.silero_ready = true;
+    }
+}
+
+fn play_stream(
+    parts: mpsc::Receiver<Vec<u8>>,
+    cancelled: &AtomicBool,
+    id: u32,
+    clip: u32,
+    events: &Events,
+) {
+    let result = AudioOutput::open(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1))
+        .map_err(|error| error.to_string())
+        .and_then(|output| {
+            feed_stream(&output, parts, cancelled, || {
+                events.send(Event::Playing(id, Ok(())));
+            })
+        });
+    match result {
+        Ok(()) if !cancelled.load(Ordering::Acquire) => {
+            events.send(Event::Played(id, clip));
+        }
+        Err(error) => {
+            events.send(Event::Playing(id, Err(error)));
+        }
+        _ => {}
+    }
+}
+
+// Keep one output device and sample clock for the entire passage. The worker
+// can finish well ahead of the sound card, so a push may only consume a prefix.
+fn feed_stream(
+    output: &AudioOutput,
+    parts: mpsc::Receiver<Vec<u8>>,
+    cancelled: &AtomicBool,
+    started: impl FnOnce(),
+) -> Result<(), String> {
+    let tick = Duration::from_millis(10);
+    let mut started = Some(started);
+    let mut draining = false;
+    while !cancelled.load(Ordering::Acquire) {
+        match output.state() {
+            AudioOutputState::DeviceLost(error) => return Err(error),
+            AudioOutputState::Ended => return Ok(()),
+            _ => {}
+        }
+        if draining {
+            std::thread::sleep(tick);
+            continue;
+        }
+        let part = match parts.recv_timeout(tick) {
+            Ok(part) => part,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if started.is_some() {
+                    return Ok(());
+                }
+                output.finish();
+                draining = true;
+                continue;
+            }
+        };
+        let mut pcm = part.as_slice();
+        while !pcm.is_empty() && !cancelled.load(Ordering::Acquire) {
+            match output.push_bytes(pcm) {
+                Ok(0) | Err(rune::AudioPushError::Full) => std::thread::sleep(tick),
+                Ok(count) => {
+                    pcm = &pcm[count..];
+                    if let Some(notify) = started.take() {
+                        output.play();
+                        notify();
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    output.pause();
+    output.flush();
+    Ok(())
+}
+
+fn play_clip(wav: &[u8], cancelled: &AtomicBool, id: u32, clip: u32, events: &Events) {
+    let player = AudioClip::from_wav_bytes(wav)
+        .map_err(|error| error.to_string())
+        .and_then(|clip| AudioClipPlayer::open(clip).map_err(|error| error.to_string()));
+    match player {
+        Ok(player) if !cancelled.load(Ordering::Acquire) => {
+            player.play();
+            events.send(Event::Playing(id, Ok(())));
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    player.stop();
+                    return;
+                }
+                match player.state() {
+                    AudioOutputState::Ended => break,
+                    AudioOutputState::DeviceLost(error) => {
+                        events.send(Event::Playing(id, Err(error)));
+                        return;
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            events.send(Event::Played(id, clip));
+        }
+        Ok(_) => (),
+        Err(error) => {
+            events.send(Event::Playing(id, Err(error)));
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancel_reply();
+        if self.live.is_some() {
+            let _ = self.engine.stop_live();
+        }
+        if !matches!(self.recording, Recording::Idle) {
+            let _ = self.engine.microphone.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires installed Qwen RU and a macOS output device (muted)"]
+    fn stream_recording_to_muted_device() {
+        check_device(Voice::QwenRu(ProfileId::Recording));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires installed Silero, OpenVoice and a macOS output device (muted)"]
+    fn stream_host_to_muted_device() {
+        check_device(Voice::HOST);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_device(voice: Voice) {
+        let root = std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap();
+        let script = std::env::var_os("EFIR_TEST_SPEECH_SCRIPT").unwrap();
+        let speech = crate::speech::Speech::new(root.into(), script.into());
+        speech.warm_voice(voice).unwrap();
+        let (sender, parts) = mpsc::channel();
+        let start = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let mut frames = 0;
+            speech.stream_voice(voice,
+                "Знаешь, я сегодня рано проснулся. За окном ещё было тихо, и только во дворе пели птицы. Я открыл окно и вдруг понял, как давно не слышал эту тишину.",
+                |pcm| {
+                    frames += pcm.len() / 2;
+                    sender.send(pcm).is_ok()
+                },
+            ).unwrap();
+            frames
+        });
+        let output =
+            AudioOutput::open(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1).muted(true))
+                .unwrap();
+        let mut first = None;
+        feed_stream(&output, parts, &AtomicBool::new(false), || {
+            first = Some(start.elapsed());
+        })
+        .unwrap();
+        let frames = worker.join().unwrap();
+        eprintln!(
+            "Output {:?}, first push {:?}, total {:?}, frames {}",
+            output.backend(),
+            first.unwrap(),
+            start.elapsed(),
+            frames
+        );
+        assert_eq!(output.heard_frames(), frames as u64);
+        assert!(frames > 22_050);
+    }
+
+    #[test]
+    fn empty_stream_closes_without_starting_playback() {
+        let output =
+            AudioOutput::open_silent(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1)).unwrap();
+        let (sender, parts) = mpsc::channel();
+        drop(sender);
+        feed_stream(&output, parts, &AtomicBool::new(false), || {
+            panic!("empty audio")
+        })
+        .unwrap();
+        assert!(!output.is_playing());
+    }
+
+    #[test]
+    fn streaming_output_starts_before_eof_and_drains_partial_writes() {
+        let output = AudioOutput::open_silent(
+            AudioOutputSpec::new(SampleFormat::I16, 22_050, 1)
+                .buffer_duration(Duration::from_millis(100)),
+        )
+        .unwrap();
+        let (sender, parts) = mpsc::channel();
+        sender.send(vec![1; 4410]).unwrap();
+        feed_stream(&output, parts, &AtomicBool::new(false), move || {
+            sender.send(vec![2; 8820]).unwrap();
+        })
+        .unwrap();
+        assert_eq!(output.state(), AudioOutputState::Ended);
+        assert_eq!(output.heard_frames(), 6615);
+    }
+
+    #[test]
+    fn manual_stop_does_not_wait_for_another_decoder_block() {
+        let output =
+            AudioOutput::open_silent(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1)).unwrap();
+        let (sender, parts) = mpsc::channel();
+        sender.send(vec![1; 4410]).unwrap();
+        let cancelled = AtomicBool::new(false);
+        feed_stream(&output, parts, &cancelled, || {
+            cancelled.store(true, Ordering::Release)
+        })
+        .unwrap();
+        assert!(!output.is_playing());
+        assert!(sender.send(vec![1; 4410]).is_err());
+    }
+}

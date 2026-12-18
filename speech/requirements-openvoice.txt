@@ -1,0 +1,2 @@
+-r requirements-silero.txt
+onnxruntime==1.32.0
