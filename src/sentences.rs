@@ -82,6 +82,8 @@ pub fn is_english_text(text: &str) -> bool {
     text.bytes().any(|b| b.is_ascii_alphabetic()) && !NON_LATIN_LETTER.is_match(text)
 }
 
+pub const PASSAGE_CHAR_LIMIT: usize = 190;
+
 /// Keep prosody across sentence boundaries. Never
 /// split a complete sentence to fit the smaller multi-sentence budget.
 pub fn take_passage(
@@ -97,7 +99,7 @@ pub fn take_passage(
     let mut count = 1;
     for next in queue.iter().skip(1) {
         let combined = length + 1 + next.chars().count();
-        if combined > 190 || (english_ready && is_english_text(next)) {
+        if combined > PASSAGE_CHAR_LIMIT || (english_ready && is_english_text(next)) {
             break;
         }
         length = combined;
@@ -109,6 +111,27 @@ pub fn take_passage(
         return None;
     }
     Some(queue.drain(..count).collect::<Vec<_>>().join(" "))
+}
+
+pub fn take_with_followup(
+    queue: &mut VecDeque<String>,
+    english_ready: bool,
+    closed: bool,
+) -> Option<String> {
+    let first = queue.front()?;
+    let length = first.chars().count();
+    if length >= 16 || (english_ready && is_english_text(first)) {
+        return queue.pop_front();
+    }
+    // A very short prompt can make the model continue past the final word.
+    // Give it one complete follow-up sentence when it belongs to this voice.
+    let Some(next) = queue.get(1) else {
+        return if closed { queue.pop_front() } else { None };
+    };
+    if length + 1 + next.chars().count() > 360 || (english_ready && is_english_text(next)) {
+        return queue.pop_front();
+    }
+    Some(queue.drain(..2).collect::<Vec<_>>().join(" "))
 }
 
 #[derive(Default)]
@@ -231,6 +254,39 @@ impl Sentences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_sentence_waits_for_one_followup_without_changing_punctuation() {
+        let mut sentences = Sentences::default();
+        let mut queue: VecDeque<_> = sentences.push("Привет! Всё нормально,", false).into();
+        assert_eq!(take_with_followup(&mut queue, true, false), None);
+        queue.extend(sentences.push(" на связи. А у тебя как?", true));
+        assert_eq!(
+            take_with_followup(&mut queue, true, true).as_deref(),
+            Some("Привет! Всё нормально, на связи.")
+        );
+        assert_eq!(
+            take_with_followup(&mut queue, true, true).as_deref(),
+            Some("А у тебя как?")
+        );
+
+        let mut queue = VecDeque::from(["Привет!".into(), "How are you today?".into()]);
+        assert_eq!(
+            take_with_followup(&mut queue, true, false).as_deref(),
+            Some("Привет!")
+        );
+        assert_eq!(
+            take_with_followup(&mut queue, true, false).as_deref(),
+            Some("How are you today?")
+        );
+
+        let mut queue = VecDeque::from(["Привет!".into()]);
+        assert_eq!(
+            take_with_followup(&mut queue, true, true).as_deref(),
+            Some("Привет!")
+        );
+    }
+
     #[test]
     fn stress_keeps_punctuation_and_fast_sentence_boundaries() {
         let mut sentences = Sentences::conversational();

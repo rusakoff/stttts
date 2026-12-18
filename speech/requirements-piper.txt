@@ -1,0 +1,7 @@
+# VITS uses the model's bundled eSpeak data with this version.
+sherpa-onnx==1.12.40
+numpy==2.5.5
+num2words==0.5.14
+pymorphy3==2.0.6
+pymorphy3-dicts-ru==2.4.417150.4580142
+msvc-runtime==14.51.36231 ; sys_platform == "win32"

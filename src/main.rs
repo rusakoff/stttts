@@ -7,16 +7,19 @@ mod engine;
 mod go;
 mod live_voice;
 mod microphone;
+mod model_download;
+mod native_speech;
 mod profiles;
 mod sentences;
 mod settings;
 mod speech;
 mod ui;
+mod zonos;
 #[cfg(target_os = "macos")]
 mod voice_io;
 
 fn main() {
-    rune::run(rune::AppSpec {
+    let app = rune::AppSpec {
         min_size: Some((490.0, 560.0)),
         setup: Some(app::State::setup),
         poll: Some(|state, _, tx| state.poll(tx)),
@@ -31,12 +34,34 @@ fn main() {
                 };
                 s.open_settings(app::Section::Chat);
             }),
+            ("rvc-tuning", |s| {
+                s.example();
+                s.settings.tts_engine = settings::TtsEngine::Silero;
+                s.settings.silero_version = settings::SileroVersion::V56;
+                s.settings.silero_voice = settings::SileroVoice::Burunov;
+                s.settings
+                    .rvc_tuning
+                    .insert(settings::SileroVoice::Burunov, settings::RvcTuning::LIVELY);
+                s.open_settings(app::Section::Voice);
+                s.editor.as_mut().unwrap().tuning_open = true;
+            }),
+            ("rvc", |s| {
+                s.example();
+                s.settings.tts_engine = settings::TtsEngine::Silero;
+                s.settings.silero_version = settings::SileroVersion::V56;
+                s.settings.silero_voice = settings::SileroVoice::Chonishvili;
+                s.settings.silero_max_quality = true;
+                s.settings.silero_intonation = settings::Intonation::Conversational;
+                s.open_settings(app::Section::Voice);
+            }),
             ("intonation", |s| {
                 s.example();
                 s.settings.tts_engine = settings::TtsEngine::Silero;
                 s.settings.silero_version = settings::SileroVersion::V56;
                 s.settings.silero_voice = settings::SileroVoice::Eugene;
-                s.settings.silero_intonation = settings::Intonation::Conversational;
+                s.settings.silero_max_quality = true;
+                s.settings.silero_intonation = settings::Intonation::Natural;
+                s.settings.silero_smooth_eugene = true;
                 s.open_settings(app::Section::Voice);
             }),
             ("silero-v4", |s| {
@@ -55,10 +80,11 @@ fn main() {
             }),
             ("voices", |s| {
                 s.example();
-                s.settings.tts_engine = if s.qwen_ru_ready {
+                s.settings.tts_engine = if s.qwen_ru_ready || s.qwen_compact_ready {
+                    if !s.qwen_ru_ready {
+                        s.settings.qwen_size = settings::QwenSize::Base06;
+                    }
                     settings::TtsEngine::QwenRu
-                } else if settings::QWEN_SUPPORTED {
-                    settings::TtsEngine::Qwen
                 } else {
                     settings::TtsEngine::KokoroRu
                 };
@@ -66,5 +92,8 @@ fn main() {
             }),
         ],
         ..rune::AppSpec::new("Эфир", (980.0, 740.0), app::State::new, ui::view)
-    });
+    };
+    rune::App::new(app)
+        .in_window_popup_menus(!rune::popup_menu_supported())
+        .run();
 }

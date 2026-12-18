@@ -44,6 +44,8 @@ class OpenVoiceTests(unittest.TestCase):
         engine = Engine(Path("."))
         engine.silero = Mock()
         engine.converter = Mock()
+        engine.converter_profile = "recording"
+        engine.converter_source = "aidar"
 
         def audio():
             yield np.sin(np.arange(RATE) * 0.1) / 10, RATE
@@ -52,8 +54,40 @@ class OpenVoiceTests(unittest.TestCase):
         engine.converter.stream.return_value = audio()
         with patch("engine.silero_pcm", return_value=bytes(2 * RATE)) as synth:
             engine.stream_recording("Замо́к и за́мок.", lambda _: False, "host")
-        synth.assert_called_once_with(engine.silero, "Зам+ок и з+амок.", "aidar")
+        synth.assert_called_once_with(engine.silero, "Зам+ок и з+амок.", "aidar", natural=False)
         self.assertIsNone(engine.local_voice)
+
+    def test_switching_profile_and_source_reuses_converter_and_updates_references(self):
+        first = "a" * 32
+        second = "b" * 32
+        engine = Engine(Path("models"))
+        audio = np.sin(np.arange(RATE) * 0.1) / 10
+        with patch("openvoice.Converter") as converter, patch(
+            "engine.silero_pcm", return_value=bytes(2 * RATE)
+        ) as synth:
+            converter.return_value.stream.side_effect = lambda _: iter([(audio, RATE)])
+            engine.silero = Mock()
+            engine.warm_voice("openvoice", first)
+            for profile in (first, second, second, first):
+                list(engine.render_pcm("Доброе утро!", "openvoice", profile))
+            for source in ("eugene", "eugene", "aidar"):
+                engine.warm_voice("openvoice", first, source=source)
+            list(engine.render_pcm("Слышишь, как поют ‹птицы›?", "openvoice", first,
+                                   source="eugene", intonation="natural"))
+            converter.assert_called_once()
+            self.assertEqual(converter.call_args.args[-2].name, "aidar.wav")
+            self.assertEqual(converter.call_args.args[-1], Path("profiles") / first / "recording.wav")
+            self.assertEqual(
+                [call.args[0] for call in converter.return_value.select_target.call_args_list],
+                [Path("profiles") / profile / "recording.wav" for profile in (second, first)],
+            )
+            self.assertEqual(
+                [call.args[0].name for call in converter.return_value.select_source.call_args_list],
+                ["eugene.wav", "aidar.wav", "eugene.wav"],
+            )
+            self.assertEqual(synth.call_args.args[2], "eugene")
+            self.assertIn("*птицы", synth.call_args.args[1])
+            self.assertTrue(synth.call_args.kwargs["natural"])
 
     def test_bad_output_raises_before_playback(self):
         converter = Converter.__new__(Converter)

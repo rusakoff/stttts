@@ -15,8 +15,12 @@ use uuid::Uuid;
 use crate::engine::{Engine, Event, Events, Install, voice};
 use crate::go::{Message, Model, Role};
 use crate::live_voice::PauseHint;
-use crate::sentences::{Sentences, SpeechHints, is_english_text, take_passage};
-use crate::settings::{KeySource, Settings, SileroVersion};
+use crate::sentences::{
+    PASSAGE_CHAR_LIMIT, Sentences, SpeechHints, is_english_text, take_passage, take_with_followup,
+};
+use crate::settings::{
+    Intonation, KeySource, QwenSize, Settings, SileroVersion, TtsEngine, XVibeVoice,
+};
 use crate::speech::Voice;
 
 // Keep pronunciation local. Only content is included in subsequent Go requests.
@@ -40,7 +44,7 @@ impl ChatMessage {
     }
 
     pub fn replay_text(&self, voice: Voice) -> &str {
-        if matches!(voice, Voice::Silero { .. }) {
+        if voice.is_silero() {
             self.spoken.as_deref().unwrap_or(&self.content)
         } else {
             &self.content
@@ -85,6 +89,7 @@ pub struct Reply {
     pub content: String,
     partial: String,
     hints: SpeechHints,
+    voice: Voice,
     live: bool,
     task: JoinHandle<()>,
 }
@@ -95,12 +100,29 @@ impl Reply {
     }
 }
 
-fn reply_settings(settings: &Settings, live: bool) -> Settings {
-    let mut request = settings.clone();
+fn reply_settings(settings: &Settings, sound: &Settings, live: bool) -> Settings {
+    let mut request = Settings {
+        model: settings.model.clone(),
+        quick_replies: settings.quick_replies,
+        early_replies: settings.early_replies,
+        topic: settings.topic.clone(),
+        prompt: settings.prompt.clone(),
+        auto_speak: settings.auto_speak,
+        silero_stress: settings.silero_stress,
+        ..sound.clone()
+    };
     if live {
         request.prompt.push_str(concat!(
             "\n\nВ живом разговоре по возможности начни ответ с законченного предложения по существу длиной до семи слов. ",
             "Говори разговорными фразами, без вводных похвал и пересказа вопроса. Если нужно, добавь подробности.",
+        ));
+    } else if request.auto_speak
+        && request.fast_chat()
+        && matches!(voice(&request), Voice::QwenRu(..))
+    {
+        request.prompt.push_str(concat!(
+            "\n\nЕсли формат ответа позволяет, начни с законченного предложения по существу длиной до семи слов. ",
+            "Для озвучки по-русски пиши ё и используй естественную пунктуацию.",
         ));
     }
     if request.use_silero_stress() {
@@ -112,11 +134,22 @@ fn reply_settings(settings: &Settings, live: bool) -> Settings {
         ));
     }
     if request.use_silero_focus() {
-        request.prompt.push_str(concat!(
-            "\n\nПиши для устной беседы. Чередуй короткие и развёрнутые фразы, расставляй паузы пунктуацией. ",
-            "Когда есть важное различие или неожиданная деталь, выдели одно русское слово знаками ‹ ›. ",
-            "Например, «Мы приедем не завтра, а ‹сегодня›». Используй это редко, без разметки в коде и ссылках.",
-        ));
+        if request.intonation() == Intonation::Natural {
+            request.prompt.push_str(concat!(
+                "\n\nПиши так, как сказал бы это собеседнику вслух. Начни с короткой законченной мысли. ",
+                "Связывай следующие предложения по смыслу, меняй их длину. Ставь вопросительный знак в вопросах, ",
+                "тире перед пояснением и многоточие только при настоящей заминке. ",
+                "Редко выделяй одно русское слово знаками ‹ ›, когда уточняешь его в вопросе или противопоставляешь ",
+                "две мысли. Например, «Мы приедем не завтра, а ‹сегодня›». Оставь код, цитаты и ссылки без разметки. ",
+                "Не вставляй SSML или описания эмоций.",
+            ));
+        } else {
+            request.prompt.push_str(concat!(
+                "\n\nПиши для устной беседы. Чередуй короткие и развёрнутые фразы, расставляй паузы пунктуацией. ",
+                "Когда есть важное различие или неожиданная деталь, выдели одно русское слово знаками ‹ ›. ",
+                "Например, «Мы приедем не завтра, а ‹сегодня›». Используй это редко, без разметки в коде и ссылках.",
+            ));
+        }
     }
     request
 }
@@ -209,6 +242,7 @@ pub struct SampleEditor {
 }
 
 pub struct Editor {
+    pub tuning_open: bool,
     pub profile_message: String,
     pub importing: Option<u32>,
     pub sample: Option<SampleEditor>,
@@ -225,6 +259,7 @@ impl Editor {
     fn new(values: &Settings, section: Section) -> Self {
         Self {
             section,
+            tuning_open: false,
             profile_message: String::new(),
             importing: None,
             sample: None,
@@ -235,6 +270,16 @@ impl Editor {
             prompt: TextEdit::new(&values.prompt),
             values: values.clone(),
         }
+    }
+
+    pub fn select_profile(&mut self, id: ProfileId) {
+        match self.values.tts_engine {
+            TtsEngine::XVibePocketTts => self.values.xvibe_voice = XVibeVoice::Profile(id),
+            TtsEngine::Zonos3Mini => self.values.zonos_profile = id,
+            _ => self.values.qwen_ru_profile = id,
+        }
+        self.removing = None;
+        self.profile_message.clear();
     }
 
     fn settings(&self) -> Settings {
@@ -252,9 +297,11 @@ impl Editor {
     }
 }
 
+pub const QWEN_SAMPLE: &str = "Слушай, а ты помнишь тот дом у моря? Знаешь, что я запомнил лучше всего? Тишину — и этот тёплый ветер с моря.";
+
 enum Prepared {
     Wav(Vec<u8>),
-    Stream(mpsc::Receiver<Vec<u8>>),
+    Stream(u32, mpsc::Receiver<Vec<u8>>),
 }
 
 struct Playback {
@@ -262,8 +309,11 @@ struct Playback {
     voice: Voice,
     live: bool,
     cancelled: Arc<AtomicBool>,
+    replay: bool,
+    english_fallback: bool,
     sentences: Sentences,
     queue: VecDeque<String>,
+    reply_chars: usize,
     ready: VecDeque<Prepared>,
     waiting_for_context: bool,
     synthesizing: bool,
@@ -273,6 +323,50 @@ struct Playback {
     closed: bool,
 }
 
+impl Playback {
+    // Let a short follow-up collect a neighbour only while another clip is playing.
+    fn natural_followup(&self) -> bool {
+        self.active.is_some()
+            && matches!(
+                self.voice,
+                Voice::Silero {
+                    version: SileroVersion::V56,
+                    intonation: Intonation::Natural,
+                    ..
+                }
+                | Voice::OpenVoice {
+                    intonation: Intonation::Natural,
+                    ..
+                }
+            )
+    }
+
+    fn next_text(&mut self, english_ready: bool) -> Option<String> {
+        if matches!(self.voice, Voice::Zonos3Mini(_) | Voice::XVibePocketTts { .. }) {
+            if self.reply_chars <= PASSAGE_CHAR_LIMIT {
+                return if self.closed {
+                    take_passage(&mut self.queue, english_ready, false)
+                } else {
+                    None
+                };
+            }
+            return take_with_followup(&mut self.queue, english_ready, self.closed);
+        }
+        if !self.voice.is_silero() && !matches!(self.voice, Voice::QwenRu(..)) {
+            return self.queue.pop_front();
+        }
+        let waiting = self.waiting_for_context && !self.closed;
+        if waiting && self.natural_followup() && self.queue.len() == 1 {
+            return None;
+        }
+        take_passage(
+            &mut self.queue,
+            english_ready,
+            waiting && matches!(self.voice, Voice::QwenRu(..)),
+        )
+    }
+}
+
 pub struct State {
     engine: Arc<Engine>,
     runtime: Runtime,
@@ -280,18 +374,25 @@ pub struct State {
     inbox: mpsc::Receiver<Event>,
     serial: u32,
     pub settings: Settings,
+    composer_sound: Option<Settings>,
     pub editor: Option<Editor>,
     pub key_source: KeySource,
     pub loading_key: bool,
-    pub base_ready: bool,
+    pub gigaam_ready: bool,
+    pub vosk_ready: bool,
     pub silero_ready: bool,
     pub silero_v4_ready: bool,
     pub openvoice_ready: bool,
+    pub rvc_ready: bool,
     pub kokoro_ready: bool,
+    pub piper_ready: bool,
+    pub tiny_voca_ru_ready: bool,
+    pub xvibe_ready: bool,
+    pub zonos_ready: bool,
     pub kokoro_ru_ready: bool,
-    pub qwen_ready: bool,
     pub profiles: Vec<Profile>,
     pub qwen_ru_ready: bool,
+    pub qwen_compact_ready: bool,
     pub installing: Option<Install>,
     pub saving: bool,
     pub checking: bool,
@@ -327,34 +428,60 @@ impl State {
             .build()
             .expect("Не удалось запустить фоновые задачи");
         let key_source = KeySource::Missing;
-        let base_ready = engine.speech.ready();
+        let gigaam_ready = engine.speech.gigaam_ready();
+        let vosk_ready = engine.speech.vosk_ready();
         let silero_ready = engine.speech.silero_ready(SileroVersion::V56);
         let silero_v4_ready = engine.speech.silero_ready(SileroVersion::V4);
+        let rvc_ready = engine.speech.rvc_ready();
         let openvoice_ready = engine.speech.openvoice_ready();
         let kokoro_ready = engine.speech.kokoro_ready();
+        let piper_ready = engine.speech.piper_ready();
+        let tiny_voca_ru_ready = engine.speech.tiny_voca_ru_ready();
+        let xvibe_ready = engine.speech.xvibe_ready();
+        let zonos_ready = engine.speech.zonos_ready();
         let kokoro_ru_ready = engine.speech.kokoro_ru_ready();
-        let qwen_ready = engine.speech.qwen_ready();
         let profiles = profiles::library(&engine.speech.profiles_dir());
         if !profiles.iter().any(|p| p.id == settings.qwen_ru_profile) {
             settings.qwen_ru_profile = profiles[0].id;
         }
-        let qwen_ru_ready = engine.speech.qwen_ru_ready();
+        if !profiles.iter().any(|p| p.id == settings.zonos_profile) {
+            settings.zonos_profile = ProfileId::Eugene;
+        }
+        if let XVibeVoice::Profile(id) = settings.xvibe_voice
+            && !profiles.iter().any(|profile| profile.id == id)
+        {
+            settings.xvibe_voice = XVibeVoice::default();
+        }
+        if let Some(id) = settings.silero_voice.openvoice_profile()
+            && !profiles.iter().any(|profile| profile.id == id)
+        {
+            settings.silero_voice = crate::settings::SileroVoice::Eugene;
+        }
+        let qwen_ru_ready = engine.speech.qwen_ru_ready(QwenSize::Ru17);
+        let qwen_compact_ready = engine.speech.qwen_ru_ready(QwenSize::Base06);
         Self {
             engine,
             runtime,
             events,
             inbox,
             settings,
+            composer_sound: None,
             notice,
-            base_ready,
+            gigaam_ready,
+            vosk_ready,
             silero_ready,
             silero_v4_ready,
             openvoice_ready,
+            rvc_ready,
             kokoro_ready,
+            piper_ready,
+            tiny_voca_ru_ready,
+            xvibe_ready,
+            zonos_ready,
             kokoro_ru_ready,
-            qwen_ready,
             profiles,
             qwen_ru_ready,
+            qwen_compact_ready,
             key_source,
             loading_key: true,
             serial: 0,
@@ -383,7 +510,16 @@ impl State {
     pub fn setup(&mut self, wake: Waker) {
         self.events.bind(wake);
         let selected = voice(&self.settings);
-        if matches!(selected, Voice::QwenRu(_) | Voice::Silero { .. }) && self.voice_ready(selected)
+        if matches!(
+            selected,
+            Voice::Piper
+                | Voice::TinyVocaRu { .. }
+                | Voice::XVibePocketTts { .. }
+                | Voice::QwenRu(..)
+                | Voice::Zonos3Mini(_)
+                | Voice::Silero { .. }
+                | Voice::OpenVoice { .. }
+        ) && self.voice_ready(selected)
         {
             self.warm(selected);
         }
@@ -394,8 +530,10 @@ impl State {
                 events.send(Event::KeySource(engine.store.key_source()));
             });
         }
-        if cfg!(windows) && !self.base_ready {
-            self.install(Install::Base);
+        if cfg!(windows) && !self.gigaam_ready {
+            self.install(Install::GigaAm);
+        } else if cfg!(windows) && matches!(selected, Voice::Vosk { .. }) && !self.vosk_ready {
+            self.install(Install::Vosk);
         }
     }
 
@@ -426,31 +564,70 @@ impl State {
     }
     pub fn voice_ready(&self, selected: Voice) -> bool {
         match selected {
-            Voice::HOST => self.openvoice_ready,
+            Voice::OpenVoice { profile, .. } => {
+                self.openvoice_ready && self.profiles.iter().any(|entry| entry.id == profile)
+            }
+            Voice::Silero { speaker, .. } if speaker.is_rvc() && !self.rvc_ready => false,
             Voice::Silero { version, .. } => match version {
                 SileroVersion::V56 => self.silero_ready,
                 SileroVersion::V4 => self.silero_v4_ready,
             },
-            Voice::Vosk { .. } => self.base_ready,
+            Voice::Vosk { .. } => self.vosk_ready,
             Voice::Kokoro => self.kokoro_ready,
+            Voice::Piper => self.piper_ready,
+            Voice::TinyVocaRu { .. } => self.tiny_voca_ru_ready,
+            Voice::XVibePocketTts {
+                speaker: XVibeVoice::Profile(id),
+            } => {
+                self.xvibe_ready && self.profiles.iter().any(|profile| profile.id == id)
+            }
+            Voice::XVibePocketTts { .. } => self.xvibe_ready,
             Voice::KokoroRu { .. } => self.kokoro_ru_ready,
-            Voice::Qwen { .. } => self.qwen_ready,
-            Voice::QwenRu(id) => self.qwen_ru_ready && self.profiles.iter().any(|p| p.id == id),
+            Voice::QwenRu(id, size) => {
+                self.qwen_ready_for(size) && self.profiles.iter().any(|p| p.id == id)
+            }
+            Voice::Zonos3Mini(id) => {
+                self.zonos_ready && self.profiles.iter().any(|profile| profile.id == id)
+            }
         }
     }
     pub fn current_voice_ready(&self) -> bool {
-        self.voice_ready(voice(&self.settings))
+        self.voice_ready(voice(self.composer_sound()))
     }
+
+    pub fn composer_sound(&self) -> &Settings {
+        self.composer_sound.as_ref().unwrap_or(&self.settings)
+    }
+
+    pub fn select_composer_sound(&mut self, select: impl FnOnce(&mut Settings)) {
+        if self.can_edit() && self.editor.is_none() && !self.palette {
+            let previous = voice(self.composer_sound());
+            select(
+                self.composer_sound
+                    .get_or_insert_with(|| self.settings.clone()),
+            );
+            if voice(self.composer_sound()) != previous {
+                self.stop_playback();
+                self.notice.clear();
+            }
+        }
+    }
+
+    pub fn composer_sound_install(&self) -> Option<Install> {
+        self.voice_install(voice(self.composer_sound()))
+    }
+
     pub fn playing(&self) -> bool {
         self.playback.is_some()
     }
+
     pub fn can_live(&self) -> bool {
         match &self.live {
             Some(live) => live.phase == LivePhase::Active,
             None => {
                 self.can_edit()
                     && self.key_source != KeySource::Missing
-                    && self.base_ready
+                    && self.gigaam_ready
                     && self.current_voice_ready()
             }
         }
@@ -513,18 +690,25 @@ impl State {
         self.stop_playback();
         self.notice.clear();
         self.editor = None;
-        // A preview can have released Qwen or switched the reference. Restore
-        // the saved voice before the next reply, even after cancelling edits.
-        let selected = voice(&self.settings);
-        if matches!(selected, Voice::QwenRu(_)) && self.voice_ready(selected) {
+        let selected = voice(self.composer_sound());
+        if matches!(
+            selected,
+            Voice::QwenRu(..) | Voice::OpenVoice { .. } | Voice::Zonos3Mini(_)
+        ) && self.voice_ready(selected)
+        {
             self.warm(selected);
         }
     }
 
-    pub fn previewing(&self, profile: ProfileId) -> bool {
-        self.playback
-            .as_ref()
-            .is_some_and(|p| p.voice == Voice::QwenRu(profile))
+    pub fn qwen_ready_for(&self, size: QwenSize) -> bool {
+        match size {
+            QwenSize::Ru17 => self.qwen_ru_ready,
+            QwenSize::Base06 => self.qwen_compact_ready,
+        }
+    }
+
+    pub fn previewing(&self, voice: Voice) -> bool {
+        self.playback.as_ref().is_some_and(|p| p.voice == voice)
     }
 
     pub fn import_voice(&mut self, path: std::path::PathBuf) {
@@ -556,7 +740,7 @@ impl State {
         let wav = sample.wav.clone();
         let selected = voice(&editor.values);
         let id = self.id();
-        self.begin_playback(id, selected, false, Some(wav));
+        self.begin_playback(id, selected, false, Some(wav), true);
         self.pump();
     }
 
@@ -575,7 +759,7 @@ impl State {
         match profiles::save(&root, &sample) {
             Ok(id) => {
                 self.profiles = profiles::library(&root);
-                editor.values.qwen_ru_profile = id;
+                editor.select_profile(id);
                 editor.sample = None;
                 editor.profile_message =
                     "Голос добавлен. Нажмите «Сохранить», чтобы использовать его в разговоре."
@@ -593,7 +777,15 @@ impl State {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        if voice(&self.settings) == Voice::QwenRu(id) {
+        if matches!(
+            voice(&self.settings),
+            Voice::QwenRu(current, _)
+                | Voice::Zonos3Mini(current)
+                | Voice::OpenVoice { profile: current, .. }
+                | Voice::XVibePocketTts { speaker: XVibeVoice::Profile(current) }
+                if current == id
+        )
+        {
             editor.profile_message = "Сначала выберите другой голос и сохраните настройки.".into();
             return;
         }
@@ -612,6 +804,31 @@ impl State {
                 }
                 if editor.values.qwen_ru_profile == id {
                     editor.values.qwen_ru_profile = self.settings.qwen_ru_profile;
+                }
+                if self.settings.silero_voice.openvoice_profile() == Some(id) {
+                    self.settings.silero_voice = crate::settings::SileroVoice::Eugene;
+                }
+                if editor.values.silero_voice.openvoice_profile() == Some(id) {
+                    editor.values.silero_voice = self.settings.silero_voice;
+                }
+                for values in [&mut self.settings, &mut editor.values]
+                    .into_iter()
+                    .chain(self.composer_sound.as_mut())
+                {
+                    if values.xvibe_voice == XVibeVoice::Profile(id) {
+                        values.xvibe_voice = XVibeVoice::default();
+                    }
+                    if values.zonos_profile == id {
+                        values.zonos_profile = ProfileId::Eugene;
+                    }
+                }
+                if let Some(values) = &mut self.composer_sound {
+                    if values.qwen_ru_profile == id {
+                        values.qwen_ru_profile = self.settings.qwen_ru_profile;
+                    }
+                    if values.silero_voice.openvoice_profile() == Some(id) {
+                        values.silero_voice = self.settings.silero_voice;
+                    }
                 }
                 editor.profile_message =
                     "Голос удалён из библиотеки. Исходный файл сохранён.".into();
@@ -634,17 +851,20 @@ impl State {
             return;
         }
         let selected = voice(&settings);
-        let missing = match selected {
-            Voice::HOST if !self.openvoice_ready => Some(Install::OpenVoice),
-            Voice::Silero { version, .. } if !self.voice_ready(selected) => {
-                Some(Install::Silero(version))
+        match selected {
+            Voice::OpenVoice { profile: id, .. }
+            | Voice::Zonos3Mini(id)
+            | Voice::XVibePocketTts {
+                speaker: XVibeVoice::Profile(id),
             }
-            Voice::KokoroRu { .. } if !self.kokoro_ru_ready => Some(Install::KokoroRu),
-            Voice::QwenRu(_) if !self.qwen_ru_ready => Some(Install::QwenRu),
-            Voice::Qwen { .. } if !self.qwen_ready => Some(Install::Qwen),
-            _ => None,
-        };
-        if let Some(kind) = missing {
+                if !self.profiles.iter().any(|profile| profile.id == id) =>
+            {
+                self.notice = "Не найден образец выбранного голоса.".into();
+                return;
+            }
+            _ => {}
+        }
+        if let Some(kind) = self.voice_install(selected) {
             if let Some(editor) = &mut self.editor {
                 editor.section = Section::Voice;
             }
@@ -653,6 +873,29 @@ impl State {
             self.saving = true;
         } else {
             self.save(settings);
+        }
+    }
+
+    fn voice_install(&self, selected: Voice) -> Option<Install> {
+        match selected {
+            Voice::Vosk { .. } if !self.vosk_ready => Some(Install::Vosk),
+            Voice::OpenVoice { .. } if !self.openvoice_ready => Some(Install::OpenVoice),
+            Voice::Silero {
+                speaker, version, ..
+            } if speaker.is_rvc() && !self.rvc_ready => Some(Install::Rvc(version)),
+            Voice::Silero { version, .. } if !self.voice_ready(selected) => {
+                Some(Install::Silero(version))
+            }
+            Voice::KokoroRu { .. } if !self.kokoro_ru_ready => Some(Install::KokoroRu),
+            Voice::Piper if !self.piper_ready => Some(Install::Piper),
+            Voice::TinyVocaRu { .. } if !self.tiny_voca_ru_ready => Some(Install::TinyVocaRu),
+            Voice::XVibePocketTts { .. } if !self.xvibe_ready => Some(Install::XVibePocketTts),
+            Voice::Zonos3Mini(_) if !self.zonos_ready => Some(Install::Zonos3Mini),
+            Voice::QwenRu(_, QwenSize::Ru17) if !self.qwen_ru_ready => Some(Install::QwenRu),
+            Voice::QwenRu(_, QwenSize::Base06) if !self.qwen_compact_ready => {
+                Some(Install::QwenCompact)
+            }
+            _ => None,
         }
     }
 
@@ -752,9 +995,10 @@ impl State {
         self.notice.clear();
         let reply = self.start_reply(text, live);
         let id = reply.id;
+        let selected = reply.voice;
         self.reply = Some(reply);
         if live || self.settings.auto_speak {
-            self.begin_playback(id, voice(&self.settings), live, None);
+            self.begin_playback(id, selected, live, None, true);
         }
     }
 
@@ -776,7 +1020,8 @@ impl State {
             role: Role::User,
             content: text.clone(),
         });
-        let settings = reply_settings(&self.settings, live);
+        let settings = reply_settings(&self.settings, self.composer_sound(), live);
+        let voice = voice(&settings);
         let hints = SpeechHints {
             stress: settings.use_silero_stress(),
             focus: settings.use_silero_focus(),
@@ -794,6 +1039,7 @@ impl State {
             content: text,
             partial: String::new(),
             hints,
+            voice,
             live,
             task,
         }
@@ -830,8 +1076,9 @@ impl State {
         let id = early.reply.id;
         let mut reply = early.reply;
         let buffered = std::mem::take(&mut reply.partial);
+        let voice = reply.voice;
         self.reply = Some(reply);
-        self.begin_playback(id, voice(&self.settings), true, None);
+        self.begin_playback(id, voice, true, None, true);
         if let Some(answer) = early.completed {
             self.finish_reply(id, Ok(answer));
         } else {
@@ -889,18 +1136,45 @@ impl State {
     }
 
     pub fn replay(&mut self, text: &str, selected: Voice) {
+        self.replay_voice(text, selected, true);
+    }
+
+    pub fn replay_message(&mut self, index: usize, comparison: bool) {
+        let selected = if comparison {
+            voice(self.composer_sound())
+        } else {
+            voice(&self.settings)
+        };
+        if let Some(message) = self.chat().messages.get(index) {
+            let text = message.replay_text(selected).to_owned();
+            self.replay_voice(&text, selected, !comparison);
+        }
+    }
+
+    fn replay_voice(&mut self, text: &str, selected: Voice, english_fallback: bool) {
         if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
             return;
         }
         let id = self.id();
-        self.begin_playback(id, selected, false, None);
+        self.begin_playback(id, selected, false, None, english_fallback);
+        if let Some(audio) = self.playback.as_mut() {
+            audio.replay = true;
+        }
         self.enqueue(id, text, true);
         self.pump();
     }
 
-    fn begin_playback(&mut self, id: u32, selected: Voice, live: bool, sample: Option<Vec<u8>>) {
+    fn begin_playback(
+        &mut self,
+        id: u32,
+        selected: Voice,
+        live: bool,
+        sample: Option<Vec<u8>>,
+        english_fallback: bool,
+    ) {
         self.stop_playback();
-        if sample.is_none() && !self.voice_ready(selected) && !self.kokoro_ready {
+        let can_speak = self.voice_ready(selected) || (english_fallback && self.kokoro_ready);
+        if sample.is_none() && !can_speak {
             return;
         }
         let preview = sample.is_some();
@@ -909,12 +1183,17 @@ impl State {
             voice: selected,
             live,
             cancelled: Arc::new(AtomicBool::new(false)),
+            replay: false,
+            english_fallback,
             sentences: match selected {
-                Voice::QwenRu(_) | Voice::Silero { .. } => Sentences::conversational(),
+                Voice::QwenRu(..) | Voice::Silero { .. } | Voice::OpenVoice { .. } => {
+                    Sentences::conversational()
+                }
                 Voice::Vosk { .. } | Voice::Kokoro if live => Sentences::live(),
                 _ => Sentences::default(),
             },
             queue: VecDeque::new(),
+            reply_chars: 0,
             ready: sample.into_iter().map(Prepared::Wav).collect(),
             waiting_for_context: false,
             synthesizing: false,
@@ -932,7 +1211,7 @@ impl State {
                 self.stop_live();
                 self.notice = error;
             }
-        } else if !preview {
+        } else if !preview && english_fallback {
             self.warm_playback(selected);
         }
     }
@@ -959,19 +1238,26 @@ impl State {
             .as_mut()
             .filter(|audio| audio.id == id && !audio.closed)
         {
-            let opening = matches!(audio.voice, Voice::QwenRu(_))
+            let opening = matches!(audio.voice, Voice::QwenRu(..))
                 && audio.clip == 0
                 && !audio.synthesizing
                 && audio.ready.is_empty()
                 && audio.queue.is_empty();
+            let followup =
+                audio.natural_followup() && audio.queue.is_empty() && audio.ready.is_empty();
             audio.queue.extend(audio.sentences.push(text, final_delta));
+            audio.reply_chars += text.chars().count();
             audio.closed = final_delta;
-            if opening && !final_delta && !audio.queue.is_empty() {
+            if !final_delta
+                && audio.queue.len() == 1
+                && (opening || (followup && audio.queue[0].chars().count() < 90))
+            {
                 audio.waiting_for_context = true;
                 let events = self.events.clone();
+                let clip = audio.clip;
                 self.runtime.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    events.send(Event::OpeningReady(id));
+                    tokio::time::sleep(Duration::from_millis(if opening { 40 } else { 110 })).await;
+                    events.send(Event::ContextReady(id, clip));
                 });
             }
         }
@@ -1009,6 +1295,9 @@ impl State {
             let clip = audio.clip;
             let id = audio.id;
             let live = audio.live;
+            // Keep a second decoder block in reserve for manual replay.
+            // Live and automatic answers still start with the first block.
+            let buffer_replay = audio.replay && matches!(audio.voice, Voice::QwenRu(..));
             let cancelled = Arc::clone(&audio.cancelled);
             let prepared = audio.ready.pop_front().unwrap();
             let engine = Arc::clone(&self.engine);
@@ -1020,8 +1309,8 @@ impl State {
                     return;
                 }
                 let wav = match prepared {
-                    Prepared::Stream(parts) => {
-                        play_stream(parts, &cancelled, id, clip, &events);
+                    Prepared::Stream(rate, parts) => {
+                        play_stream(rate, parts, &cancelled, id, clip, &events, buffer_replay);
                         return;
                     }
                     Prepared::Wav(wav) => wav,
@@ -1043,27 +1332,20 @@ impl State {
 
         // Use the time left in a long passage to prepare the one after a
         // short clip too. Keep the queue bounded for interrupted replies.
-        let ahead = if matches!(audio.voice, Voice::QwenRu(_)) {
+        let ahead = if matches!(audio.voice, Voice::QwenRu(..)) {
             2
         } else {
             1
         };
         if audio.ready.len() < ahead && !audio.synthesizing {
-            let next = if matches!(audio.voice, Voice::QwenRu(_) | Voice::Silero { .. }) {
-                take_passage(
-                    &mut audio.queue,
-                    self.kokoro_ready,
-                    audio.waiting_for_context && !audio.closed,
-                )
-            } else {
-                audio.queue.pop_front()
-            };
+            let english_ready = audio.english_fallback && self.kokoro_ready;
+            let next = audio.next_text(english_ready);
             if let Some(text) = next {
                 audio.waiting_for_context = false;
                 let engine = Arc::clone(&self.engine);
                 let events = self.events.clone();
                 let id = audio.id;
-                let voice = if self.kokoro_ready && is_english_text(&text) {
+                let voice = if english_ready && is_english_text(&text) {
                     Voice::Kokoro
                 } else {
                     audio.voice
@@ -1078,12 +1360,12 @@ impl State {
                     let result = if voice.streams() {
                         let (sender, receiver) = mpsc::channel();
                         // Open the output while the worker decodes the first samples.
-                        if !events.send(Event::StreamStarted(id, receiver)) {
+                        if !events.send(Event::StreamStarted(id, voice.output_rate(), receiver)) {
                             return;
                         }
                         engine
                             .speech
-                            .stream_voice(voice, &text, |pcm| {
+                            .stream_voice(voice, &text, opening, |pcm| {
                                 !cancelled.load(Ordering::Acquire) && sender.send(pcm).is_ok()
                             })
                             .map(|()| None)
@@ -1109,7 +1391,7 @@ impl State {
     pub fn toggle_record(&mut self) {
         match self.recording {
             Recording::Active { .. } => self.finish_record(),
-            Recording::Idle if self.can_edit() && self.base_ready => {
+            Recording::Idle if self.can_edit() && self.gigaam_ready => {
                 self.stop_playback();
                 self.notice.clear();
                 self.recording = Recording::Starting;
@@ -1172,7 +1454,7 @@ impl State {
         self.prepare_live_connection();
         let quick = self.settings.fast_chat();
         self.live = Some(Live::new(id));
-        self.warm_playback(voice(&self.settings));
+        self.warm_playback(voice(self.composer_sound()));
         let engine = Arc::clone(&self.engine);
         let events = self.events.clone();
         self.runtime.spawn_blocking(move || {
@@ -1344,10 +1626,17 @@ impl State {
                 self.saving = false;
                 match result {
                     Ok(settings) => {
+                        if voice(&settings) != voice(&self.settings) {
+                            self.composer_sound = None;
+                        }
                         self.settings = settings;
                         self.close_settings();
-                        let selected = voice(&self.settings);
-                        if !matches!(selected, Voice::QwenRu(_)) && self.voice_ready(selected) {
+                        let selected = voice(self.composer_sound());
+                        if !matches!(
+                            selected,
+                            Voice::QwenRu(..) | Voice::OpenVoice { .. } | Voice::Zonos3Mini(_)
+                        ) && self.voice_ready(selected)
+                        {
                             self.warm(selected);
                         }
                     }
@@ -1357,21 +1646,32 @@ impl State {
             Event::InstallProgress(kind, progress) if self.installing == Some(kind) => {
                 let label = match progress.stage.as_str() {
                     "gigaam" => "Скачиваем GigaAM RU",
+                    "gigaam_check" => "Проверяем распознавание речи",
                     "vosk" => "Скачиваем Vosk TTS",
                     "silero" => "Скачиваем Silero TTS",
-                    "openvoice" => "Скачиваем OpenVoice для «Ведущего»",
-                    "openvoice_check" => "Проверяем голос «Ведущий»",
+                    "rvc" => "Скачиваем три голоса и модели RVC",
+                    "rvc_check" => "Проверяем голоса RVC",
+                    "openvoice" => "Скачиваем OpenVoice",
+                    "openvoice_check" => "Проверяем перенос тембра",
                     "kokoro" => "Скачиваем Kokoro",
+                    "piper" => "Скачиваем Piper TTS",
+                    "tiny-voca-ru" => "Скачиваем tiny-voca-ru",
+                    "xvibe-pocket-tts" => "Скачиваем xVibePocketTTS",
+                    "zonos3-mini" => "Скачиваем ZONOS3-Mini",
+                    "zonos3-mini_check" => "Проверяем голос из записи",
                     "kokoro-ru" => "Скачиваем Kokoro RU и RUAccent",
                     "ruaccent" => "Скачиваем словари и модели ударений",
+                    "qwen-compact" => "Скачиваем Qwen Base 0.6B",
+                    "qwen-compact_check" => "Проверяем голос из записи",
                     "qwen-ru" => "Скачиваем Qwen RU и RUAccent",
                     "qwen-ru_check" => "Проверяем голос из записи",
-                    "qwen" => "Скачиваем Qwen3-TTS",
                     "kokoro-ru_check" => "Проверяем голоса Kokoro RU",
-                    "qwen_check" => "Проверяем голос Qwen3-TTS",
                     "unpack" => "Распаковываем модель",
                     "silero_check" => "Проверяем голос Silero",
                     "kokoro_check" => "Проверяем голос Kokoro",
+                    "piper_check" => "Проверяем голос Piper TTS",
+                    "tiny-voca-ru_check" => "Проверяем оба голоса tiny-voca-ru",
+                    "xvibe-pocket-tts_check" => "Проверяем поток xVibePocketTTS",
                     "ready" => "Модели установлены",
                     _ => "Устанавливаем голосовые библиотеки",
                 };
@@ -1383,20 +1683,33 @@ impl State {
                 self.installing = None;
                 match result {
                     Ok(()) => {
-                        self.base_ready = self.engine.speech.ready();
+                        self.gigaam_ready = self.engine.speech.gigaam_ready();
+                        self.vosk_ready = self.engine.speech.vosk_ready();
                         self.silero_ready = self.engine.speech.silero_ready(SileroVersion::V56);
                         self.silero_v4_ready = self.engine.speech.silero_ready(SileroVersion::V4);
+                        self.rvc_ready = self.engine.speech.rvc_ready();
                         self.openvoice_ready = self.engine.speech.openvoice_ready();
                         self.kokoro_ready = self.engine.speech.kokoro_ready();
+                        self.piper_ready = self.engine.speech.piper_ready();
+                        self.tiny_voca_ru_ready = self.engine.speech.tiny_voca_ru_ready();
+                        self.xvibe_ready = self.engine.speech.xvibe_ready();
+                        self.zonos_ready = self.engine.speech.zonos_ready();
                         self.kokoro_ru_ready = self.engine.speech.kokoro_ru_ready();
-                        self.qwen_ready = self.engine.speech.qwen_ready();
-                        self.qwen_ru_ready = self.engine.speech.qwen_ru_ready();
+                        self.qwen_ru_ready = self.engine.speech.qwen_ru_ready(QwenSize::Ru17);
+                        self.qwen_compact_ready =
+                            self.engine.speech.qwen_ru_ready(QwenSize::Base06);
                         if kind == Install::Kokoro && self.kokoro_ready {
                             self.warm(Voice::Kokoro);
                         }
                         self.notice = "Модели установлены.".into();
                         if let Some(settings) = self.pending_save.take() {
                             self.save(settings);
+                        } else if cfg!(windows)
+                            && kind == Install::GigaAm
+                            && matches!(voice(&self.settings), Voice::Vosk { .. })
+                            && !self.vosk_ready
+                        {
+                            self.install(Install::Vosk);
                         }
                     }
                     Err(error) => {
@@ -1431,14 +1744,18 @@ impl State {
                     self.finish_reply(id, result);
                 }
             }
-            Event::OpeningReady(id) => {
-                if let Some(audio) = self.playback.as_mut().filter(|p| p.id == id) {
+            Event::ContextReady(id, clip) => {
+                if let Some(audio) = self
+                    .playback
+                    .as_mut()
+                    .filter(|p| p.id == id && p.clip == clip)
+                {
                     audio.waiting_for_context = false;
                 }
             }
-            Event::StreamStarted(id, parts) => {
+            Event::StreamStarted(id, rate, parts) => {
                 if let Some(audio) = self.playback.as_mut().filter(|p| p.id == id) {
-                    audio.ready.push_back(Prepared::Stream(parts));
+                    audio.ready.push_back(Prepared::Stream(rate, parts));
                 }
             }
             Event::Synthesized(id, result)
@@ -1521,10 +1838,10 @@ impl State {
                     live.pending += 1;
                     self.prepare_live_connection();
                     if self.settings.fast_chat() {
-                        if let Voice::QwenRu(profile) = voice(&self.settings) {
+                        if let Voice::QwenRu(profile, size) = voice(self.composer_sound()) {
                             let engine = Arc::clone(&self.engine);
                             self.runtime
-                                .spawn_blocking(move || engine.speech.prepare_turn(profile));
+                                .spawn_blocking(move || engine.speech.prepare_turn(profile, size));
                         }
                     }
                 }
@@ -1623,22 +1940,25 @@ impl State {
         self.chat_mut().draft = TextEdit::new("Как выбрать голос для разговора?");
         self.key_source = KeySource::File;
         self.loading_key = false;
-        self.base_ready = true;
+        self.gigaam_ready = true;
+        self.vosk_ready = true;
         self.silero_ready = true;
     }
 }
 
 fn play_stream(
+    rate: u32,
     parts: mpsc::Receiver<Vec<u8>>,
     cancelled: &AtomicBool,
     id: u32,
     clip: u32,
     events: &Events,
+    buffer_replay: bool,
 ) {
-    let result = AudioOutput::open(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1))
+    let result = AudioOutput::open(AudioOutputSpec::new(SampleFormat::I16, rate, 1))
         .map_err(|error| error.to_string())
         .and_then(|output| {
-            feed_stream(&output, parts, cancelled, || {
+            feed_stream(&output, parts, cancelled, buffer_replay, || {
                 events.send(Event::Playing(id, Ok(())));
             })
         });
@@ -1659,9 +1979,16 @@ fn feed_stream(
     output: &AudioOutput,
     parts: mpsc::Receiver<Vec<u8>>,
     cancelled: &AtomicBool,
+    buffer_replay: bool,
     started: impl FnOnce(),
 ) -> Result<(), String> {
+    let threshold = if buffer_replay {
+        (output.sample_rate() as usize / 4).min(output.capacity_frames()) * 2
+    } else {
+        1
+    };
     let tick = Duration::from_millis(10);
+    let mut buffered_bytes = 0;
     let mut started = Some(started);
     let mut draining = false;
     while !cancelled.load(Ordering::Acquire) {
@@ -1678,8 +2005,12 @@ fn feed_stream(
             Ok(part) => part,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if started.is_some() {
-                    return Ok(());
+                if let Some(notify) = started.take() {
+                    if buffered_bytes == 0 {
+                        return Ok(());
+                    }
+                    output.play();
+                    notify();
                 }
                 output.finish();
                 draining = true;
@@ -1692,7 +2023,10 @@ fn feed_stream(
                 Ok(0) | Err(rune::AudioPushError::Full) => std::thread::sleep(tick),
                 Ok(count) => {
                     pcm = &pcm[count..];
-                    if let Some(notify) = started.take() {
+                    buffered_bytes += count;
+                    if buffered_bytes >= threshold
+                        && let Some(notify) = started.take()
+                    {
                         output.play();
                         notify();
                     }
@@ -1754,6 +2088,26 @@ impl Drop for State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reply_uses_composer_voice_and_preserves_chat_settings_and_default_voice() {
+        let mut state = State::new();
+        state.settings.tts_engine = TtsEngine::Vosk;
+        state.settings.voice = 0;
+        state.select_composer_sound(|values| values.voice = 3);
+        state.select_composer_sound(|values| values.tts_engine = TtsEngine::Piper);
+        assert!(matches!(voice(state.composer_sound()), Voice::Piper));
+        state.select_composer_sound(|values| values.tts_engine = TtsEngine::Vosk);
+        state.settings.model = "current-chat-model".into();
+        state.settings.prompt = "Новый промпт.".into();
+        for live in [false, true] {
+            let request = reply_settings(&state.settings, state.composer_sound(), live);
+            assert!(matches!(voice(&request), Voice::Vosk { speaker: 3 }));
+            assert_eq!(request.model, state.settings.model);
+            assert!(request.prompt.starts_with(&state.settings.prompt));
+        }
+        assert!(matches!(voice(&state.settings), Voice::Vosk { speaker: 0 }));
+    }
+
     fn provisional() -> (State, PauseHint) {
         let mut state = State::new();
         state.settings = Settings {
@@ -1762,7 +2116,7 @@ mod tests {
             ..Default::default()
         };
         state.silero_ready = true;
-        state.base_ready = true;
+        state.gigaam_ready = true;
         let mut live = Live::new(1);
         live.phase = LivePhase::Active;
         live.talking = true;
@@ -1780,6 +2134,7 @@ mod tests {
                     stress: true,
                     focus: true,
                 },
+                voice: voice(state.composer_sound()),
                 live: true,
                 task: state.runtime.spawn(std::future::pending()),
             },
@@ -1787,6 +2142,37 @@ mod tests {
         });
         state.live = Some(live);
         (state, pause)
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[cfg(target_arch = "aarch64")]
+    fn qwen_short_opener_only_for_spoken_fast_chat() {
+        let mut settings = Settings {
+            tts_engine: crate::settings::TtsEngine::QwenRu,
+            model: Settings::DEEPSEEK_FAST.into(),
+            ..Default::default()
+        };
+        for live in [true, false] {
+            assert_eq!(
+                reply_settings(&settings, &settings, live)
+                    .prompt
+                    .matches("до семи слов")
+                    .count(),
+                1
+            );
+        }
+        settings.quick_replies = false;
+        assert_eq!(
+            reply_settings(&settings, &settings, false).prompt,
+            settings.prompt
+        );
+        settings.quick_replies = true;
+        settings.auto_speak = false;
+        assert_eq!(
+            reply_settings(&settings, &settings, false).prompt,
+            settings.prompt
+        );
     }
 
     #[test]
@@ -1802,7 +2188,7 @@ mod tests {
         for version in [SileroVersion::V4, SileroVersion::V56] {
             settings.silero_version = version;
             for live in [true, false] {
-                let request = reply_settings(&settings, live);
+                let request = reply_settings(&settings, &settings, live);
                 assert!(request.prompt.starts_with(&settings.prompt));
                 assert_eq!(request.prompt.matches("U+0301").count(), 1);
                 assert_eq!(request.prompt.contains("до семи слов"), live);
@@ -1810,19 +2196,28 @@ mod tests {
         }
         assert_eq!(settings.prompt, "Моя инструкция.");
         settings.silero_stress = false;
-        assert_eq!(reply_settings(&settings, false).prompt, settings.prompt);
+        assert_eq!(
+            reply_settings(&settings, &settings, false).prompt,
+            settings.prompt
+        );
         settings.silero_stress = true;
         settings.tts_engine = TtsEngine::Vosk;
-        assert_eq!(reply_settings(&settings, false).prompt, settings.prompt);
+        assert_eq!(
+            reply_settings(&settings, &settings, false).prompt,
+            settings.prompt
+        );
         settings.tts_engine = TtsEngine::Silero;
         settings.model = "another-model".into();
-        assert_eq!(reply_settings(&settings, false).prompt, settings.prompt);
+        assert_eq!(
+            reply_settings(&settings, &settings, false).prompt,
+            settings.prompt
+        );
     }
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn intonation_is_independent_of_stress_and_only_for_native_v56() {
-        use crate::settings::{Intonation, SileroVoice, TtsEngine};
+    fn intonation_is_independent_of_stress_and_configurable_for_openvoice() {
+        use crate::settings::{Intonation, OpenVoiceSource, SileroVoice, TtsEngine};
         let mut settings = Settings {
             tts_engine: TtsEngine::Silero,
             model: Settings::DEEPSEEK_FAST.into(),
@@ -1831,11 +2226,19 @@ mod tests {
             ..Default::default()
         };
         assert!(!settings.use_silero_focus());
-        for style in [Intonation::Conversational, Intonation::Expressive] {
+        for style in [
+            Intonation::Conversational,
+            Intonation::Expressive,
+            Intonation::Natural,
+        ] {
             settings.silero_intonation = style;
             assert!(settings.use_silero_focus());
-            let request = reply_settings(&settings, true);
+            let request = reply_settings(&settings, &settings, true);
             assert!(request.prompt.contains("‹сегодня›"));
+            assert_eq!(
+                request.prompt.contains("собеседнику вслух"),
+                style == Intonation::Natural
+            );
             assert!(!request.prompt.contains("U+0301"));
             assert!(
                 matches!(voice(&settings), Voice::Silero { intonation, .. } if intonation == style)
@@ -1847,9 +2250,103 @@ mod tests {
         settings.silero_voice = SileroVoice::Host;
         assert!(voice(&settings) == Voice::HOST);
         assert!(!settings.use_silero_focus());
+        settings.openvoice_source = OpenVoiceSource::Eugene;
+        settings.openvoice_intonation = Intonation::Conversational;
+        assert!(settings.use_silero_focus());
+        assert!(matches!(
+            voice(&settings),
+            Voice::OpenVoice {
+                profile: ProfileId::Recording,
+                source: OpenVoiceSource::Eugene,
+                intonation: Intonation::Conversational,
+            }
+        ));
+        let request = reply_settings(&settings, &settings, false);
+        assert!(request.prompt.contains("‹сегодня›"));
+        assert!(!request.prompt.contains("собеседнику вслух"));
         settings.silero_voice = SileroVoice::Eugene;
+        assert_eq!(settings.intonation(), Intonation::Natural);
         settings.model = "other".into();
         assert!(!settings.use_silero_focus());
+    }
+
+    #[test]
+    fn zonos_and_xvibe_send_a_short_reply_together() {
+        let (mut state, _) = provisional();
+        let opener = "Привет! Всё нормально, на связи.";
+        let question = "А у тебя как?";
+        for selected in [
+            Voice::Zonos3Mini(ProfileId::Eugene),
+            Voice::XVibePocketTts {
+                speaker: XVibeVoice::Profile(ProfileId::Eugene),
+            },
+        ] {
+            for streamed in [false, true] {
+                state.begin_playback(42, selected, false, Some(vec![]), true);
+                state.playback.as_mut().unwrap().closed = false;
+                let expected = format!("{opener} {question}");
+                if streamed {
+                    state.enqueue(42, opener, false);
+                    assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
+                    state.enqueue(42, &format!(" {question}"), false);
+                    assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
+                    state.enqueue(42, "", true);
+                } else {
+                    state.enqueue(42, &expected, true);
+                }
+                let audio = state.playback.as_mut().unwrap();
+                assert_eq!(audio.next_text(false).as_deref(), Some(expected.as_str()));
+                assert_eq!(audio.next_text(false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn zonos_starts_long_replies_before_the_text_is_complete() {
+        let (mut state, _) = provisional();
+        state.begin_playback(42, Voice::Zonos3Mini(ProfileId::Eugene), false, Some(vec![]), true);
+        state.playback.as_mut().unwrap().closed = false;
+        state.enqueue(42, "Привет! Всё нормально, на связи. ", false);
+        assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
+        let sentence = "Сегодня мы встретились с друзьями и пошли гулять по парку.";
+        state.enqueue(42, &format!("{sentence} ").repeat(4), false);
+        let audio = state.playback.as_mut().unwrap();
+        assert!(!audio.closed);
+        assert_eq!(audio.next_text(false).as_deref(), Some("Привет! Всё нормально, на связи."));
+        assert_eq!(audio.next_text(false).as_deref(), Some(sentence));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn natural_speech_starts_immediately_and_only_waits_during_playback() {
+        let (mut state, _) = provisional();
+        let selected = voice(&Settings {
+            tts_engine: crate::settings::TtsEngine::Silero,
+            silero_intonation: Intonation::Natural,
+            ..Default::default()
+        });
+        // A preview buffer skips device and model warmup in this queue test.
+        state.begin_playback(42, selected, false, Some(vec![]), true);
+        let audio = state.playback.as_mut().unwrap();
+        audio.closed = false;
+        audio.ready.clear();
+        state.enqueue(42, "Слышишь?", false);
+        let audio = state.playback.as_mut().unwrap();
+        assert_eq!(audio.next_text(false).as_deref(), Some("Слышишь?"));
+        audio.active = Some(1);
+        audio.clip = 1;
+        state.enqueue(42, " Тут тихо. За", false);
+        assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
+        state.enqueue(42, " окном дождь. А", false);
+        let audio = state.playback.as_mut().unwrap();
+        assert_eq!(
+            audio.next_text(false).as_deref(),
+            Some("Тут тихо. За окном дождь.")
+        );
+        state.enqueue(42, " дома тепло. И", false);
+        let audio = state.playback.as_mut().unwrap();
+        audio.active = None;
+        assert_eq!(audio.next_text(false).as_deref(), Some("А дома тепло."));
     }
 
     #[test]
@@ -1927,6 +2424,9 @@ mod tests {
                 speaker: SileroVoice::Eugene,
                 version,
                 intonation: crate::settings::Intonation::Conversational,
+                tuning: None,
+                maximum: false,
+                smooth: false,
             };
             assert_eq!(message.replay_text(voice), marked);
         }
@@ -2045,7 +2545,14 @@ mod tests {
     #[test]
     #[ignore = "requires installed Qwen RU and a macOS output device (muted)"]
     fn stream_recording_to_muted_device() {
-        check_device(Voice::QwenRu(ProfileId::Recording));
+        check_device(Voice::QwenRu(ProfileId::Recording, QwenSize::Ru17));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires installed Qwen RU and a macOS output device (muted)"]
+    fn stream_eugene_to_muted_device() {
+        check_device(Voice::QwenRu(ProfileId::Eugene, QwenSize::Ru17));
     }
 
     #[cfg(target_os = "macos")]
@@ -2053,6 +2560,65 @@ mod tests {
     #[ignore = "requires installed Silero, OpenVoice and a macOS output device (muted)"]
     fn stream_host_to_muted_device() {
         check_device(Voice::HOST);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires installed xVibePocketTTS and a macOS output device (muted)"]
+    fn stream_xvibe_to_muted_device() {
+        check_device(Voice::XVibePocketTts {
+            speaker: crate::settings::XVibeVoice::MaleDeep,
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn maximum_quality_preserves_voice_selection_and_rates() {
+        use crate::settings::{SileroVoice, TtsEngine};
+        let mut settings = Settings {
+            tts_engine: TtsEngine::Silero,
+            silero_voice: SileroVoice::Eugene,
+            ..Default::default()
+        };
+        assert_eq!(voice(&settings).output_rate(), 22_050);
+        assert!(!voice(&settings).streams());
+        settings.silero_max_quality = true;
+        settings.silero_smooth_eugene = true;
+        assert!(matches!(
+            voice(&settings),
+            Voice::Silero { smooth: true, .. }
+        ));
+        assert_eq!(voice(&settings).output_rate(), 48_000);
+        assert!(voice(&settings).streams());
+        settings.silero_voice = SileroVoice::Chonishvili;
+        assert!(matches!(
+            voice(&settings),
+            Voice::Silero { smooth: false, .. }
+        ));
+        assert_eq!(voice(&settings).output_rate(), 40_000);
+        assert!(voice(&settings).streams());
+        settings.silero_voice = SileroVoice::Host;
+        assert!(voice(&settings) == Voice::HOST);
+        assert_eq!(voice(&settings).output_rate(), 22_050);
+        settings.tts_engine = TtsEngine::KokoroRu;
+        assert_eq!(voice(&settings).output_rate(), 22_050);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires installed Silero, RVC and a macOS output device (muted)"]
+    fn maximum_quality_to_muted_device() {
+        use crate::settings::{SileroVoice, TtsEngine};
+        for speaker in [SileroVoice::Chonishvili, SileroVoice::Eugene] {
+            check_device(voice(&Settings {
+                tts_engine: TtsEngine::Silero,
+                silero_voice: speaker,
+                silero_max_quality: true,
+                silero_intonation: Intonation::Natural,
+                silero_smooth_eugene: true,
+                ..Default::default()
+            }));
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2066,7 +2632,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let mut frames = 0;
             speech.stream_voice(voice,
-                "Знаешь, я сегодня рано проснулся. За окном ещё было тихо, и только во дворе пели птицы. Я открыл окно и вдруг понял, как давно не слышал эту тишину.",
+                "Знаешь, я сегодня рано проснулся. За окном ещё было тихо, и только во дворе пели птицы. Я открыл окно и вдруг понял, как давно не слышал эту тишину.", true,
                 |pcm| {
                     frames += pcm.len() / 2;
                     sender.send(pcm).is_ok()
@@ -2074,18 +2640,26 @@ mod tests {
             ).unwrap();
             frames
         });
-        let output =
-            AudioOutput::open(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1).muted(true))
-                .unwrap();
+        let output = AudioOutput::open(
+            AudioOutputSpec::new(SampleFormat::I16, voice.output_rate(), 1).muted(true),
+        )
+        .unwrap();
         let mut first = None;
-        feed_stream(&output, parts, &AtomicBool::new(false), || {
-            first = Some(start.elapsed());
-        })
+        feed_stream(
+            &output,
+            parts,
+            &AtomicBool::new(false),
+            matches!(voice, Voice::QwenRu(ProfileId::Eugene, _)),
+            || {
+                first = Some(start.elapsed());
+            },
+        )
         .unwrap();
         let frames = worker.join().unwrap();
         eprintln!(
-            "Output {:?}, first push {:?}, total {:?}, frames {}",
+            "Output {:?} {} Hz, first push {:?}, total {:?}, frames {}",
             output.backend(),
+            voice.output_rate(),
             first.unwrap(),
             start.elapsed(),
             frames
@@ -2095,12 +2669,74 @@ mod tests {
     }
 
     #[test]
+    fn replay_buffers_two_blocks_and_flushes_short_clips() {
+        for blocks in [1, 2, 3] {
+            let output =
+                AudioOutput::open_silent(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1))
+                    .unwrap();
+            let (sender, parts) = mpsc::channel();
+            for _ in 0..blocks {
+                sender.send(vec![1; 7056]).unwrap();
+            }
+            drop(sender);
+            let mut began = false;
+            feed_stream(&output, parts, &AtomicBool::new(false), true, || {
+                began = true;
+            })
+            .unwrap();
+            assert!(began);
+            assert_eq!(output.heard_frames(), 3528 * blocks);
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires installed Qwen RU and EFIR_TEST_REFERENCE_WAV"]
+    fn replay_matches_reference_wav() {
+        let root = std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap();
+        let script = std::env::var_os("EFIR_TEST_SPEECH_SCRIPT").unwrap();
+        let speech = crate::speech::Speech::new(root.into(), script.into());
+        let mut sentences = Sentences::conversational();
+        let mut queue = sentences.push(QWEN_SAMPLE, true).into();
+        let text = take_passage(&mut queue, true, false).unwrap();
+        assert_eq!(text, QWEN_SAMPLE);
+        assert!(queue.is_empty());
+        let mut references = vec![(
+            QwenSize::Ru17,
+            std::env::var_os("EFIR_TEST_REFERENCE_WAV").unwrap(),
+        )];
+        if let Some(compact) = std::env::var_os("EFIR_TEST_COMPACT_WAV") {
+            references.push((QwenSize::Base06, compact));
+            references.push(references[0].clone());
+        }
+        for (size, path) in references {
+            let voice = Voice::QwenRu(ProfileId::Eugene, size);
+            let reference = std::fs::read(path).unwrap();
+            assert_eq!(&reference[..4], b"RIFF");
+            assert_eq!(&reference[24..28], &voice.output_rate().to_le_bytes());
+            assert_eq!(&reference[36..40], b"data");
+            speech.warm_voice(voice).unwrap();
+            for _ in 0..2 {
+                let mut pcm = Vec::new();
+                speech
+                    .stream_voice(voice, &text, true, |part| {
+                        pcm.extend(part);
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(pcm.len(), reference.len() - 44);
+                assert!(pcm == reference[44..], "replay samples differ from WAV");
+            }
+        }
+    }
+
+    #[test]
     fn empty_stream_closes_without_starting_playback() {
         let output =
             AudioOutput::open_silent(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1)).unwrap();
         let (sender, parts) = mpsc::channel();
         drop(sender);
-        feed_stream(&output, parts, &AtomicBool::new(false), || {
+        feed_stream(&output, parts, &AtomicBool::new(false), false, || {
             panic!("empty audio")
         })
         .unwrap();
@@ -2116,7 +2752,7 @@ mod tests {
         .unwrap();
         let (sender, parts) = mpsc::channel();
         sender.send(vec![1; 4410]).unwrap();
-        feed_stream(&output, parts, &AtomicBool::new(false), move || {
+        feed_stream(&output, parts, &AtomicBool::new(false), false, move || {
             sender.send(vec![2; 8820]).unwrap();
         })
         .unwrap();
@@ -2131,7 +2767,7 @@ mod tests {
         let (sender, parts) = mpsc::channel();
         sender.send(vec![1; 4410]).unwrap();
         let cancelled = AtomicBool::new(false);
-        feed_stream(&output, parts, &cancelled, || {
+        feed_stream(&output, parts, &cancelled, false, || {
             cancelled.store(true, Ordering::Release)
         })
         .unwrap();

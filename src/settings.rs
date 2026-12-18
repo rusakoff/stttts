@@ -19,17 +19,65 @@ const KEYCHAIN_ACCOUNT: &str = "OpenCode Go";
 #[serde(rename_all = "lowercase")]
 pub enum TtsEngine {
     #[cfg_attr(not(target_os = "macos"), default)]
+    #[cfg_attr(not(target_os = "macos"), serde(alias = "f5-ru", alias = "audio8", alias = "qwen"))]
     Vosk,
     #[cfg_attr(target_os = "macos", default)]
+    #[cfg_attr(target_os = "macos", serde(alias = "f5-ru", alias = "audio8", alias = "qwen"))]
     Silero,
+    Piper,
+    #[serde(rename = "tiny-voca-ru")]
+    TinyVocaRu,
+    #[serde(rename = "xvibe-pocket-tts")]
+    XVibePocketTts,
     #[serde(rename = "kokoro-ru")]
     KokoroRu,
-    Qwen,
     #[serde(rename = "qwen-ru")]
     QwenRu,
+    #[serde(rename = "zonos3-mini")]
+    Zonos3Mini,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub enum QwenSize {
+    #[default]
+    #[serde(rename = "1.7b")]
+    Ru17,
+    #[serde(rename = "0.6b")]
+    Base06,
 }
 
 pub const QWEN_SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+pub const ZONOS_SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub enum TinyVocaRuVoice {
+    #[default]
+    #[serde(rename = "F")]
+    Female,
+    #[serde(rename = "M")]
+    Male,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XVibeVoice {
+    #[default]
+    MaleDeep,
+    FemaleSilky,
+    MaleAuthoritative,
+    Profile(ProfileId),
+}
+
+impl XVibeVoice {
+    pub fn key(self) -> String {
+        match self {
+            Self::MaleDeep => "male_deep".into(),
+            Self::FemaleSilky => "female_silky".into(),
+            Self::MaleAuthoritative => "male_authoritative".into(),
+            Self::Profile(id) => id.key(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,21 +89,6 @@ pub enum KokoroRuVoice {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QwenVoice {
-    #[default]
-    Vivian,
-    Ryan,
-    Serena,
-    Aiden,
-    UncleFu,
-    OnoAnna,
-    Sohee,
-    Eric,
-    Dylan,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
 pub enum SileroVersion {
     #[default]
     #[serde(rename = "5.6")]
@@ -64,16 +97,95 @@ pub enum SileroVersion {
     V4,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SileroVoice {
     Host,
+    Custom(uuid::Uuid),
+    Klyukvin,
+    Burunov,
+    Chonishvili,
     Aidar,
     Baya,
     Kseniya,
     #[default]
     Xenia,
     Eugene,
+}
+
+impl SileroVoice {
+    pub fn openvoice_profile(self) -> Option<ProfileId> {
+        match self {
+            Self::Host => Some(ProfileId::Recording),
+            Self::Custom(id) => Some(ProfileId::Custom(id)),
+            _ => None,
+        }
+    }
+
+    pub fn is_rvc(self) -> bool {
+        matches!(self, Self::Klyukvin | Self::Burunov | Self::Chonishvili)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenVoiceSource {
+    #[default]
+    Aidar,
+    Eugene,
+    Baya,
+    Xenia,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RvcSource {
+    #[default]
+    Eugene,
+    Aidar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RvcEq {
+    #[default]
+    Flat,
+    Warm,
+    Clear,
+    Both,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PitchRange {
+    #[default]
+    Normal,
+    Wider,
+    Wide,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RvcTuning {
+    pub source: RvcSource,
+    pub pitch: i8,
+    pub range: PitchRange,
+    pub eq: RvcEq,
+    pub dynamics: bool,
+    pub pauses: bool,
+    pub breath: bool,
+}
+
+impl RvcTuning {
+    pub const LIVELY: Self = Self {
+        source: RvcSource::Aidar,
+        pitch: -2,
+        range: PitchRange::Wider,
+        eq: RvcEq::Both,
+        dynamics: true,
+        pauses: true,
+        breath: true,
+    };
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
@@ -83,6 +195,7 @@ pub enum Intonation {
     Neutral,
     Conversational,
     Expressive,
+    Natural,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -97,16 +210,36 @@ pub struct Settings {
     pub tts_engine: TtsEngine,
     pub silero_version: SileroVersion,
     pub silero_stress: bool,
+    pub silero_max_quality: bool,
+    pub silero_smooth_eugene: bool,
     pub silero_intonation: Intonation,
     pub silero_voice: SileroVoice,
+    pub openvoice_source: OpenVoiceSource,
+    pub openvoice_intonation: Intonation,
+    pub rvc_tuning: std::collections::BTreeMap<SileroVoice, RvcTuning>,
+    pub tiny_voca_ru_voice: TinyVocaRuVoice,
+    pub xvibe_voice: XVibeVoice,
     pub kokoro_ru_voice: KokoroRuVoice,
-    pub qwen_voice: QwenVoice,
     pub qwen_ru_profile: ProfileId,
+    pub qwen_size: QwenSize,
+    pub zonos_profile: ProfileId,
     pub auto_speak: bool,
 }
 
 impl Settings {
     pub const DEEPSEEK_FAST: &str = "deepseek-v4.1-flash-fast";
+
+    pub fn current_rvc(&self) -> Option<RvcTuning> {
+        self.silero_voice.is_rvc().then(|| {
+            let mut tuning = self
+                .rvc_tuning
+                .get(&self.silero_voice)
+                .copied()
+                .unwrap_or_default();
+            tuning.pitch = tuning.pitch.clamp(-4, 4);
+            tuning
+        })
+    }
 
     pub fn use_silero_stress(&self) -> bool {
         cfg!(target_os = "macos")
@@ -119,12 +252,23 @@ impl Settings {
         cfg!(target_os = "macos")
             && self.tts_engine == TtsEngine::Silero
             && self.silero_version == SileroVersion::V56
-            && self.silero_voice != SileroVoice::Host
+    }
+
+    pub fn intonation(&self) -> Intonation {
+        if self.silero_voice.openvoice_profile().is_some() {
+            self.openvoice_intonation
+        } else {
+            self.silero_intonation
+        }
+    }
+
+    pub fn supports_smoothing(&self) -> bool {
+        self.supports_intonation() && self.silero_voice == SileroVoice::Eugene
     }
 
     pub fn use_silero_focus(&self) -> bool {
         self.supports_intonation()
-            && self.silero_intonation != Intonation::Neutral
+            && self.intonation() != Intonation::Neutral
             && self.model.starts_with("deepseek-")
     }
 
@@ -145,11 +289,19 @@ impl Default for Settings {
             tts_engine: TtsEngine::default(),
             silero_version: SileroVersion::default(),
             silero_stress: true,
+            silero_max_quality: false,
+            silero_smooth_eugene: false,
             silero_intonation: Intonation::default(),
             silero_voice: SileroVoice::Xenia,
+            openvoice_source: OpenVoiceSource::default(),
+            openvoice_intonation: Intonation::default(),
+            rvc_tuning: Default::default(),
+            tiny_voca_ru_voice: TinyVocaRuVoice::default(),
+            xvibe_voice: XVibeVoice::default(),
             kokoro_ru_voice: KokoroRuVoice::default(),
-            qwen_voice: QwenVoice::default(),
             qwen_ru_profile: ProfileId::default(),
+            qwen_size: QwenSize::default(),
+            zonos_profile: ProfileId::Eugene,
             auto_speak: true,
         }
     }
@@ -372,6 +524,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rvc_tuning_is_optional_and_independent_for_each_voice() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().to_owned());
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"ttsEngine":"silero","sileroVoice":"burunov"}"#).unwrap();
+        assert_eq!(settings.current_rvc(), Some(RvcTuning::default()));
+        settings
+            .rvc_tuning
+            .insert(SileroVoice::Burunov, RvcTuning::LIVELY);
+        settings.rvc_tuning.insert(
+            SileroVoice::Klyukvin,
+            RvcTuning {
+                pitch: 3,
+                ..Default::default()
+            },
+        );
+        store.save(settings).unwrap();
+        let mut saved = store.load().unwrap();
+        assert_eq!(saved.current_rvc(), Some(RvcTuning::LIVELY));
+        saved.silero_voice = SileroVoice::Klyukvin;
+        assert_eq!(saved.current_rvc().unwrap().pitch, 3);
+        saved.silero_voice = SileroVoice::Chonishvili;
+        assert_eq!(saved.current_rvc(), Some(RvcTuning::default()));
+        saved.silero_voice = SileroVoice::Aidar;
+        assert_eq!(saved.current_rvc(), None);
+    }
+
+    #[test]
     fn quick_replies_default_on_for_existing_profiles_and_can_be_disabled() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().to_owned());
@@ -418,24 +598,50 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path().to_owned());
         let mut settings: Settings = serde_json::from_str(r#"{"ttsEngine":"silero"}"#).unwrap();
+        assert_eq!(settings.tiny_voca_ru_voice, TinyVocaRuVoice::Female);
+        assert_eq!(settings.xvibe_voice, XVibeVoice::MaleDeep);
         assert_eq!(settings.kokoro_ru_voice, KokoroRuVoice::Sveta);
-        assert_eq!(settings.qwen_voice, QwenVoice::Vivian);
+        assert_eq!(settings.zonos_profile, ProfileId::Eugene);
         settings.kokoro_ru_voice = KokoroRuVoice::Dima;
-        settings.qwen_voice = QwenVoice::OnoAnna;
+        settings.tiny_voca_ru_voice = TinyVocaRuVoice::Male;
+        assert_eq!(settings.qwen_size, QwenSize::Ru17);
+        settings.qwen_size = QwenSize::Base06;
         assert_eq!(settings.qwen_ru_profile, ProfileId::Recording);
         let id = ProfileId::Custom(uuid::Uuid::new_v4());
+        settings.xvibe_voice = XVibeVoice::Profile(id);
         settings.qwen_ru_profile = id;
-        for engine in [TtsEngine::Qwen, TtsEngine::KokoroRu, TtsEngine::QwenRu] {
+        settings.zonos_profile = ProfileId::Xenia;
+        for engine in [
+            TtsEngine::Piper,
+            TtsEngine::TinyVocaRu,
+            TtsEngine::XVibePocketTts,
+            TtsEngine::KokoroRu,
+            TtsEngine::QwenRu,
+            TtsEngine::Zonos3Mini,
+        ] {
             settings.tts_engine = engine;
             store.save(settings).unwrap();
             settings = store.load().unwrap();
             assert_eq!(settings.tts_engine, engine);
             assert_eq!(settings.qwen_ru_profile, id);
+            assert_eq!(settings.qwen_size, QwenSize::Base06);
             assert_eq!(settings.kokoro_ru_voice, KokoroRuVoice::Dima);
-            assert_eq!(
-                serde_json::to_string(&settings.qwen_voice).unwrap(),
-                r#""ono_anna""#
-            );
+            assert_eq!(settings.tiny_voca_ru_voice, TinyVocaRuVoice::Male);
+            assert_eq!(settings.xvibe_voice, XVibeVoice::Profile(id));
+            assert_eq!(settings.zonos_profile, ProfileId::Xenia);
+        }
+    }
+
+    #[test]
+    fn retired_voice_engines_use_the_default_without_losing_settings() {
+        for id in ["f5-ru", "audio8", "qwen"] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "ttsEngine": id, "qwenSize": "0.6b", "qwenVoice": "ryan", "autoSpeak": false
+            }))
+            .unwrap();
+            assert_eq!(settings.tts_engine, TtsEngine::default());
+            assert_eq!(settings.qwen_size, QwenSize::Base06);
+            assert!(!settings.auto_speak);
         }
     }
 
@@ -454,6 +660,10 @@ mod tests {
         settings.tts_engine = TtsEngine::Silero;
         assert_eq!(settings.silero_version, SileroVersion::V56);
         assert!(settings.silero_stress);
+        assert!(!settings.silero_max_quality);
+        assert!(!settings.silero_smooth_eugene);
+        settings.silero_smooth_eugene = true;
+        settings.silero_max_quality = true;
         assert_eq!(settings.silero_intonation, Intonation::Neutral);
         settings.silero_intonation = Intonation::Conversational;
         settings.silero_stress = false;
@@ -465,6 +675,8 @@ mod tests {
         assert!(matches!(settings.tts_engine, TtsEngine::Silero));
         assert_eq!(settings.silero_version, SileroVersion::V4);
         assert!(!settings.silero_stress);
+        assert!(settings.silero_max_quality);
+        assert!(settings.silero_smooth_eugene);
         assert_eq!(settings.silero_intonation, Intonation::Conversational);
         assert!(matches!(settings.silero_voice, SileroVoice::Eugene));
         assert_eq!(settings.voice, 4);

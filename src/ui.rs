@@ -1,16 +1,17 @@
 use crate::profiles::ProfileId;
 use crate::speech::Voice;
 use rune::{
-    Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, secret_input,
-    spacer, text, text_input,
+    Color, Cx, El, Key, KeyEvent, PopupItem, PopupMenu, ScrollSpec, TextEdit, TextStyle, Tx, col,
+    el, row, secret_input, spacer, text, text_input,
 };
 
 use crate::app::{Editor, LivePhase, Recording, Section, State};
 use crate::engine::{Install, voice};
 use crate::go::Role;
 use crate::settings::{
-    Intonation, KeySource, KokoroRuVoice, QWEN_SUPPORTED, QwenVoice, Settings, SileroVersion,
-    SileroVoice, TtsEngine,
+    Intonation, KeySource, KokoroRuVoice, OpenVoiceSource, PitchRange,
+    QWEN_SUPPORTED, QwenSize, RvcEq, RvcSource, RvcTuning, Settings, SileroVersion,
+    SileroVoice, TinyVocaRuVoice, TtsEngine, XVibeVoice, ZONOS_SUPPORTED,
 };
 
 #[derive(Clone, Copy)]
@@ -242,6 +243,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn conversation(s: &State, p: Palette) -> El {
     let mut messages = col().w_full().max_w(780.0).padding(24.0).gap(23.0);
+    let comparison = voice(s.composer_sound());
     for (i, message) in s.chat().messages.iter().enumerate() {
         messages = messages.child(message_row(
             s,
@@ -249,7 +251,7 @@ fn conversation(s: &State, p: Palette) -> El {
             &format!("message-{i}"),
             message.role,
             &message.content,
-            Some(message.replay_text(voice(&s.settings))),
+            Some((i, comparison)),
         ));
     }
     if let Some(reply) = &s.reply {
@@ -326,7 +328,7 @@ fn conversation(s: &State, p: Palette) -> El {
         "Микрофон"
     };
     let record_enabled =
-        s.base_ready && (s.can_edit() || matches!(s.recording, Recording::Active { .. }));
+        s.gigaam_ready && (s.can_edit() || matches!(s.recording, Recording::Active { .. }));
     let toolbar = row()
         .w_full()
         .center_y()
@@ -340,11 +342,6 @@ fn conversation(s: &State, p: Palette) -> El {
             |s, _| s.toggle_live(),
         ))
         .child(spacer().grow(1.0))
-        .child(
-            label(&s.settings.model, 11.5, 500.0, p.muted)
-                .shrink()
-                .truncate(),
-        )
         .child(button(
             p,
             "record",
@@ -384,7 +381,7 @@ fn conversation(s: &State, p: Palette) -> El {
     if !s.notice.is_empty() {
         composer = composer.child(label(&s.notice, 12.0, 500.0, p.error).wrap());
     }
-    if !status.is_empty() || s.playing() || !s.base_ready || !s.current_voice_ready() {
+    if !status.is_empty() || s.playing() || !s.gigaam_ready {
         let mut row = row()
             .w_full()
             .center_y()
@@ -410,7 +407,7 @@ fn conversation(s: &State, p: Palette) -> El {
                 |s, _| s.stop_playback(),
             ));
         }
-        if (!s.base_ready || !s.current_voice_ready()) && s.installing.is_none() {
+        if !s.gigaam_ready && s.installing.is_none() {
             row = row.child(button(
                 p,
                 "install-models",
@@ -431,6 +428,7 @@ fn conversation(s: &State, p: Palette) -> El {
             .fill(p.field)
             .border(1.0, p.border)
             .child(draft)
+            .child(composer_choices(s, p))
             .child(toolbar),
     );
     if s.key_source == KeySource::Missing && !s.loading_key {
@@ -452,13 +450,306 @@ fn conversation(s: &State, p: Palette) -> El {
         .child(composer)
 }
 
+fn picker_button(
+    p: Palette,
+    key: &'static str,
+    title: String,
+    enabled: bool,
+    open: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(title.clone())
+        .focusable(enabled)
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.48 })
+        .max_w(240.0)
+        .h(28.0)
+        .px(9.0)
+        .gap(6.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.chrome)
+        .child(label(title, 12.0, 550.0, p.ink).shrink().truncate())
+        .child(label("⌄", 12.0, 550.0, p.muted))
+        .on_press(open)
+}
+
+fn picker<T: Clone + PartialEq + 'static>(
+    p: Palette,
+    key: &'static str,
+    title: &str,
+    enabled: bool,
+    current: T,
+    choices: impl IntoIterator<Item = (T, impl Into<String>)>,
+    select: impl Fn(&mut State, T) + Clone + 'static,
+) -> El {
+    let choices: Vec<_> = choices
+        .into_iter()
+        .map(|(id, name)| (id, name.into()))
+        .collect();
+    let mut menu = PopupMenu::new();
+    let mut value = title.to_owned();
+    for (index, (id, name)) in choices.iter().enumerate() {
+        let checked = id == &current;
+        if checked {
+            value = format!("{title} · {name}");
+        }
+        menu = menu.item(PopupItem::new(index.to_string(), name).checked(checked));
+    }
+    picker_button(
+        p,
+        key,
+        value,
+        enabled && !choices.is_empty(),
+        move |_, tx| {
+            let choices = choices.clone();
+            let select = select.clone();
+            tx.popup_menu(menu.clone(), key, move |s: &mut State, picked, _| {
+                if let Some((id, _)) = picked
+                    .and_then(|id| id.parse::<usize>().ok())
+                    .and_then(|index| choices.get(index))
+                {
+                    select(s, id.clone());
+                }
+            });
+        },
+    )
+}
+
+fn composer_choices(s: &State, p: Palette) -> El {
+    let enabled = s.can_edit();
+    let chat_model = if s.models.is_empty() {
+        let title = if s.fetching_models {
+            "Загружаем модели…".into()
+        } else {
+            format!("Чат · {}", s.settings.model)
+        };
+        picker_button(
+            p,
+            "composer-model",
+            title,
+            enabled && !s.fetching_models,
+            |s, _| {
+                s.fetch_models();
+            },
+        )
+    } else {
+        let current = &s.settings.model;
+        let choices = s
+            .models
+            .iter()
+            .map(|model| (model.id.clone(), model.name.as_str()));
+        let extra = (!s.models.iter().any(|model| model.id == *current))
+            .then(|| (current.clone(), current.as_str()));
+        picker(
+            p,
+            "composer-model",
+            "Чат",
+            enabled,
+            current.clone(),
+            extra.into_iter().chain(choices),
+            |s, model| {
+                if s.can_edit() && s.editor.is_none() && !s.palette {
+                    s.settings.model = model.trim_start_matches("opencode-go/").to_owned();
+                }
+            },
+        )
+    };
+
+    let values = s.composer_sound();
+    let engines = tts_engines().flat_map(|(engine, name)| {
+        let variants = match engine {
+            TtsEngine::Silero => [
+                Some(((engine, Some(SileroVersion::V56), None), "Silero 5.6")),
+                Some(((engine, Some(SileroVersion::V4), None), "Silero 4.0")),
+            ],
+            TtsEngine::QwenRu => [
+                Some(((engine, None, Some(QwenSize::Ru17)), "Qwen RU 1.7B")),
+                Some(((engine, None, Some(QwenSize::Base06)), "Qwen Base 0.6B")),
+            ],
+            _ => [Some(((engine, None, None), name)), None],
+        };
+        variants.into_iter().flatten()
+    });
+    let engine = values.tts_engine;
+    let selected = (
+        engine,
+        (engine == TtsEngine::Silero).then_some(values.silero_version),
+        (engine == TtsEngine::QwenRu).then_some(values.qwen_size),
+    );
+    let tts = picker(
+        p,
+        "composer-tts",
+        "Озвучка",
+        enabled,
+        selected,
+        engines,
+        |s, (engine, version, size)| {
+            s.select_composer_sound(|values| {
+                values.tts_engine = engine;
+                if let Some(version) = version {
+                    select_silero_version(values, version);
+                }
+                if let Some(size) = size {
+                    values.qwen_size = size;
+                }
+            });
+        },
+    );
+    let mut controls = row()
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .gap(5.0)
+        .child(chat_model)
+        .child(tts)
+        .child(comparison_voice_picker(s, p));
+    if let Voice::OpenVoice {
+        source, intonation, ..
+    } = voice(values)
+    {
+        controls = controls
+            .child(picker(
+                p,
+                "composer-openvoice-source",
+                "Диктор",
+                enabled,
+                source,
+                OPENVOICE_SOURCES,
+                |s, source| s.select_composer_sound(|v| v.openvoice_source = source),
+            ))
+            .child(picker(
+                p,
+                "composer-openvoice-intonation",
+                "Интонация",
+                enabled,
+                intonation,
+                INTONATIONS,
+                |s, style| s.select_composer_sound(|v| v.openvoice_intonation = style),
+            ));
+    }
+    if let Some(kind) = s.composer_sound_install() {
+        controls = controls.child(button(
+            p,
+            "install-comparison",
+            "Установить для прослушивания",
+            enabled && s.installing.is_none(),
+            false,
+            move |s, _| s.install(kind),
+        ));
+    }
+    controls
+}
+
+fn voice_picker<T: Copy + PartialEq + 'static>(
+    s: &State,
+    p: Palette,
+    current: T,
+    choices: impl IntoIterator<Item = (T, impl Into<String>)>,
+    select: fn(&mut Settings, T),
+) -> El {
+    picker(
+        p,
+        "composer-voice",
+        "Голос",
+        s.can_edit(),
+        current,
+        choices,
+        move |s, id| {
+            s.select_composer_sound(|values| select(values, id));
+        },
+    )
+}
+
+fn comparison_voice_picker(s: &State, p: Palette) -> El {
+    let values = s.composer_sound();
+    match values.tts_engine {
+        TtsEngine::Silero => {
+            let library = s.profiles.iter().filter_map(|profile| {
+                let speaker = match profile.id {
+                    ProfileId::Recording => SileroVoice::Host,
+                    ProfileId::Custom(id) => SileroVoice::Custom(id),
+                    _ => return None,
+                };
+                (values.silero_version == SileroVersion::V56)
+                    .then_some((speaker, profile.name.as_str()))
+            });
+            voice_picker(
+                s,
+                p,
+                values.silero_voice,
+                SILERO_SPEAKERS
+                    .into_iter()
+                    .chain(RVC_SPEAKERS)
+                    .chain(library),
+                |v, speaker| {
+                    v.silero_voice = speaker;
+                },
+            )
+        }
+        TtsEngine::QwenRu => voice_picker(
+            s,
+            p,
+            values.qwen_ru_profile,
+            s.profiles
+                .iter()
+                .map(|profile| (profile.id, profile.name.as_str())),
+            |v, id| v.qwen_ru_profile = id,
+        ),
+        TtsEngine::Zonos3Mini => voice_picker(
+            s,
+            p,
+            values.zonos_profile,
+            s.profiles
+                .iter()
+                .map(|profile| (profile.id, profile.name.as_str())),
+            |v, id| v.zonos_profile = id,
+        ),
+        TtsEngine::XVibePocketTts => voice_picker(
+            s,
+            p,
+            values.xvibe_voice,
+            XVIBE_SPEAKERS.into_iter().chain(
+                s.profiles
+                    .iter()
+                    .map(|profile| (XVibeVoice::Profile(profile.id), profile.name.as_str())),
+            ),
+            |v, speaker| v.xvibe_voice = speaker,
+        ),
+        TtsEngine::KokoroRu => voice_picker(
+            s,
+            p,
+            values.kokoro_ru_voice,
+            KOKORO_RU_SPEAKERS,
+            |v, speaker| {
+                v.kokoro_ru_voice = speaker;
+            },
+        ),
+        TtsEngine::TinyVocaRu => voice_picker(
+            s,
+            p,
+            values.tiny_voca_ru_voice,
+            TINY_VOCA_SPEAKERS,
+            |v, speaker| {
+                v.tiny_voca_ru_voice = speaker;
+            },
+        ),
+        TtsEngine::Vosk => voice_picker(s, p, values.voice, VOSK_SPEAKERS, |v, speaker| {
+            v.voice = speaker
+        }),
+        TtsEngine::Piper => label("Голос · Ирина", 12.0, 550.0, p.muted).px(9.0),
+    }
+}
+
 fn message_row(
     s: &State,
     p: Palette,
     key: &str,
     role: Role,
     content: &str,
-    replay: Option<&str>,
+    replay: Option<(usize, Voice)>,
 ) -> El {
     if role == Role::User {
         return row().key(key).w_full().justify_end().child(
@@ -482,16 +773,40 @@ fn message_row(
         .w_full()
         .wrap(),
     );
-    if let Some(spoken) = replay.filter(|_| s.current_voice_ready() || s.kokoro_ready) {
-        let content = spoken.to_owned();
-        message = message.child(row().child(button(
-            p,
-            format!("play-{key}"),
-            "▷ Прослушать",
-            s.live.is_none(),
-            false,
-            move |s, _| s.replay(&content, voice(&s.settings)),
-        )));
+    if let Some((index, comparison)) = replay {
+        let idle = s.live.is_none() && matches!(s.recording, Recording::Idle);
+        let default = voice(&s.settings);
+        let mut actions = row().w_full().flex_wrap().gap(6.0);
+        if s.voice_ready(default) || s.kokoro_ready {
+            actions = actions.child(
+                button(
+                    p,
+                    format!("play-{key}"),
+                    "▷ Из настроек",
+                    idle,
+                    false,
+                    move |s, _| s.replay_message(index, false),
+                )
+                .label(format!(
+                    "Прослушать голосом из настроек · {}",
+                    voice_name(s, default)
+                )),
+            );
+        }
+        let name = voice_name(s, comparison);
+        message = message.child(
+            actions.child(
+                button(
+                    p,
+                    format!("compare-{key}"),
+                    format!("▷ {name}"),
+                    idle && s.voice_ready(comparison),
+                    false,
+                    move |s, _| s.replay_message(index, true),
+                )
+                .label(format!("Прослушать выбранным голосом · {name}")),
+            ),
+        );
     }
     message
 }
@@ -588,7 +903,11 @@ fn settings(s: &State, e: &Editor, p: Palette) -> El {
         .items_center()
         .child(
             col()
-                .key("settings")
+                .key(if e.tuning_open && e.section == Section::Voice {
+                    "rvc-tuning"
+                } else {
+                    "settings"
+                })
                 .w_full()
                 .grow(1.0)
                 .shrink()
@@ -783,10 +1102,10 @@ fn chat_settings(s: &State, editor: &Editor, p: Palette) -> El {
     ))
 }
 
-fn speaker_choices<T: Copy + PartialEq + 'static>(
+fn speaker_choices<'a, T: Copy + PartialEq + 'static>(
     p: Palette,
     current: T,
-    choices: impl IntoIterator<Item = (T, &'static str)>,
+    choices: impl IntoIterator<Item = (T, &'a str)>,
     select: fn(&mut Editor, T),
 ) -> El {
     let mut speakers = row().w_full().flex_wrap().gap(5.0);
@@ -863,6 +1182,55 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
                 }))
                 .child(button(p,"sample-add","Добавить в библиотеку",!sample.name.text.trim().is_empty() && !sample.transcript.text.trim().is_empty(),true,|s,_|s.add_sample())));
     }
+    let engine = e.values.tts_engine;
+    let qwen = engine == TtsEngine::QwenRu;
+    let size = e.values.qwen_size;
+    let (selected_profile, ready, sample_text) = if qwen {
+        list = list.child(speaker_choices(
+            p,
+            size,
+            [
+                (QwenSize::Ru17, "1.7B · Ударения"),
+                (QwenSize::Base06, "0.6B · Меньше памяти"),
+            ],
+            |e, size| e.values.qwen_size = size,
+        ));
+        if size == QwenSize::Base06 {
+            list = list.child(
+                label(
+                    "Модель сама выбирает ударения. Ручная разметка не учитывается.",
+                    12.5,
+                    450.0,
+                    p.muted,
+                )
+                .wrap(),
+            );
+        }
+        (
+            Some(e.values.qwen_ru_profile),
+            s.qwen_ready_for(size),
+            crate::app::QWEN_SAMPLE,
+        )
+    } else if engine == TtsEngine::Zonos3Mini {
+        (Some(e.values.zonos_profile), s.zonos_ready, VOICE_SAMPLE)
+    } else {
+        let speaker = e.values.xvibe_voice;
+        list = list.child(speaker_choices(
+            p,
+            speaker,
+            XVIBE_SPEAKERS,
+            |e, speaker| {
+                e.values.xvibe_voice = speaker;
+                e.removing = None;
+                e.profile_message.clear();
+            },
+        ));
+        let selected = match speaker {
+            XVibeVoice::Profile(id) => Some(id),
+            _ => None,
+        };
+        (selected, s.xvibe_ready, VOICE_SAMPLE)
+    };
     list=list.child(row().w_full().center_y().gap(8.0)
         .child(label("Библиотека голосов",15.0,620.0,p.ink).grow(1.0))
         .child(button(p,"import-voice","+ Добавить голос",!s.saving,false,choose_recording)))
@@ -870,8 +1238,15 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
     for profile in &s.profiles {
         let id = profile.id;
         let key = id.key();
-        let selected = e.values.qwen_ru_profile == id;
-        let playing = s.previewing(id);
+        let selected = selected_profile == Some(id);
+        let voice = match engine {
+            TtsEngine::QwenRu => Voice::QwenRu(id, size),
+            TtsEngine::Zonos3Mini => Voice::Zonos3Mini(id),
+            _ => Voice::XVibePocketTts {
+                speaker: XVibeVoice::Profile(id),
+            },
+        };
+        let playing = s.previewing(voice);
         let mut item = row()
             .w_full()
             .center_y()
@@ -906,9 +1281,7 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
                     .on_press(move |s: &mut State| {
                         s.stop_playback();
                         if let Some(e) = &mut s.editor {
-                            e.values.qwen_ru_profile = id;
-                            e.removing = None;
-                            e.profile_message.clear();
+                            e.select_profile(id);
                         }
                     }),
             );
@@ -945,15 +1318,15 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
                     move |s, _| s.remove_profile(id),
                 ));
             }
-            let original = match id {
-                ProfileId::Eugene => Some(SileroVoice::Eugene),
-                ProfileId::Aidar => Some(SileroVoice::Aidar),
-                ProfileId::Xenia => Some(SileroVoice::Xenia),
-                ProfileId::Baya => Some(SileroVoice::Baya),
-                ProfileId::Recording => Some(SileroVoice::Host),
-                ProfileId::Custom(_) => None,
-            };
-            let version = if id != ProfileId::Recording
+            let original = qwen.then(|| match id {
+                ProfileId::Eugene => SileroVoice::Eugene,
+                ProfileId::Aidar => SileroVoice::Aidar,
+                ProfileId::Xenia => SileroVoice::Xenia,
+                ProfileId::Baya => SileroVoice::Baya,
+                ProfileId::Recording => SileroVoice::Host,
+                ProfileId::Custom(id) => SileroVoice::Custom(id),
+            });
+            let version = if original.is_some_and(|speaker| speaker.openvoice_profile().is_none())
                 && s.silero_v4_ready
                 && (!s.silero_ready || e.values.silero_version == SileroVersion::V4)
             {
@@ -961,9 +1334,9 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
             } else {
                 SileroVersion::V56
             };
-            if let Some(speaker) =
-                original.filter(|_| s.silero_ready || version == SileroVersion::V4)
-            {
+            if let Some(speaker) = original.filter(|speaker| {
+                speaker.openvoice_profile().is_some() || s.silero_ready || version == SileroVersion::V4
+            }) {
                 item = item.child(button(
                     p,
                     format!("original-{key}"),
@@ -989,46 +1362,270 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
                 } else {
                     "▷ Слушать"
                 },
-                s.qwen_ru_ready,
+                ready,
                 false,
                 move |s, _| {
-                    if s.previewing(id) {
+                    if s.previewing(voice) {
                         s.stop_playback();
                     } else {
-                        s.replay(VOICE_SAMPLE, Voice::QwenRu(id));
+                        s.replay(sample_text, voice);
                     }
                 },
             ));
         }
         list = list.child(item);
     }
-    if !s.qwen_ru_ready {
+    if !ready {
+        let (title, install) = match (engine, size) {
+            (TtsEngine::QwenRu, QwenSize::Ru17) => ("Установить Qwen RU 1.7B", Install::QwenRu),
+            (TtsEngine::QwenRu, QwenSize::Base06) => {
+                ("Установить Qwen Base 0.6B", Install::QwenCompact)
+            }
+            (TtsEngine::Zonos3Mini, _) => ("Установить ZONOS3-Mini · 1,16 ГБ", Install::Zonos3Mini),
+            _ => ("Установить xVibePocketTTS", Install::XVibePocketTts),
+        };
         list = list.child(button(
             p,
             "install-library",
-            "Установить Qwen RU",
+            title,
             s.installing.is_none(),
             true,
-            |s, _| s.install(Install::QwenRu),
+            move |s, _| s.install(install),
         ));
     }
     list
 }
 
-fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
-    let mut engines = row().w_full().flex_wrap().gap(8.0);
-    for (choice, title) in [
+const RVC_SAMPLE: &str =
+    "Слушай, а ты помнишь тот дом у моря? Мы ведь были там не летом, а ‹осенью›.";
+
+const RVC_SPEAKERS: [(SileroVoice, &str); 3] = [
+    (SileroVoice::Klyukvin, "Клюквин"),
+    (SileroVoice::Burunov, "Бурунов"),
+    (SileroVoice::Chonishvili, "Чонишвили"),
+];
+
+const SILERO_SPEAKERS: [(SileroVoice, &str); 5] = [
+    (SileroVoice::Xenia, "Xenia"),
+    (SileroVoice::Kseniya, "Kseniya"),
+    (SileroVoice::Baya, "Бая"),
+    (SileroVoice::Aidar, "Айдар"),
+    (SileroVoice::Eugene, "Евгений"),
+];
+
+const OPENVOICE_SOURCES: [(OpenVoiceSource, &str); 4] = [
+    (OpenVoiceSource::Aidar, "Айдар"),
+    (OpenVoiceSource::Eugene, "Евгений"),
+    (OpenVoiceSource::Baya, "Бая"),
+    (OpenVoiceSource::Xenia, "Xenia"),
+];
+
+const INTONATIONS: [(Intonation, &str); 4] = [
+    (Intonation::Neutral, "Обычная"),
+    (Intonation::Conversational, "Разговорная"),
+    (Intonation::Expressive, "Выразительная"),
+    (Intonation::Natural, "Естественная речь"),
+];
+
+const TINY_VOCA_SPEAKERS: [(TinyVocaRuVoice, &str); 2] = [
+    (TinyVocaRuVoice::Female, "Женский"),
+    (TinyVocaRuVoice::Male, "Мужской"),
+];
+
+const XVIBE_SPEAKERS: [(XVibeVoice, &str); 3] = [
+    (XVibeVoice::MaleDeep, "Низкий мужской"),
+    (XVibeVoice::FemaleSilky, "Женский"),
+    (XVibeVoice::MaleAuthoritative, "Уверенный мужской"),
+];
+
+const KOKORO_RU_SPEAKERS: [(KokoroRuVoice, &str); 3] = [
+    (KokoroRuVoice::Sveta, "Света"),
+    (KokoroRuVoice::Masha, "Маша"),
+    (KokoroRuVoice::Dima, "Дима"),
+];
+
+const VOSK_SPEAKERS: [(u8, &str); 5] = [
+    (0, "Голос 1"),
+    (1, "Голос 2"),
+    (2, "Голос 3"),
+    (3, "Голос 4"),
+    (4, "Голос 5"),
+];
+
+fn voice_name(s: &State, voice: Voice) -> &str {
+    fn speaker_name<T: PartialEq>(speaker: T, choices: &[(T, &'static str)]) -> &'static str {
+        choices
+            .iter()
+            .find(|(id, _)| id == &speaker)
+            .map_or("Голос", |(_, name)| *name)
+    }
+
+    match voice {
+        Voice::Vosk { speaker } => speaker_name(speaker, &VOSK_SPEAKERS),
+        Voice::Silero { speaker, .. } if speaker.is_rvc() => speaker_name(speaker, &RVC_SPEAKERS),
+        Voice::Silero { speaker, .. } => speaker_name(speaker, &SILERO_SPEAKERS),
+        Voice::TinyVocaRu { speaker } => speaker_name(speaker, &TINY_VOCA_SPEAKERS),
+        Voice::KokoroRu { speaker } => speaker_name(speaker, &KOKORO_RU_SPEAKERS),
+        Voice::Piper => "Ирина",
+        Voice::Kokoro => "Kokoro",
+        Voice::QwenRu(id, _)
+        | Voice::Zonos3Mini(id)
+        | Voice::OpenVoice { profile: id, .. }
+        | Voice::XVibePocketTts {
+            speaker: XVibeVoice::Profile(id),
+        } => s
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map_or("Голос из библиотеки", |profile| {
+                profile.name.as_str()
+            }),
+        Voice::XVibePocketTts { speaker } => speaker_name(speaker, &XVIBE_SPEAKERS),
+    }
+}
+
+fn select_silero_version(values: &mut Settings, version: SileroVersion) {
+    values.silero_version = version;
+    if version == SileroVersion::V4 && values.silero_voice.openvoice_profile().is_some() {
+        values.silero_voice = SileroVoice::Eugene;
+    }
+}
+
+fn rvc_speakers(p: Palette, editor: &Editor) -> El {
+    speaker_choices(p, editor.values.silero_voice, RVC_SPEAKERS, |e, speaker| {
+        e.values.silero_voice = speaker;
+    })
+}
+
+fn tuning_button(
+    p: Palette,
+    title: &'static str,
+    active: bool,
+    change: impl Fn(&mut RvcTuning) + 'static,
+) -> El {
+    button(
+        p,
+        format!("rvc-{title}"),
+        title,
+        true,
+        active,
+        move |s, _| {
+            s.stop_playback();
+            if let Some(editor) = &mut s.editor {
+                let values = &mut editor.values;
+                if let Some(mut tuning) = values.current_rvc() {
+                    change(&mut tuning);
+                    values.rvc_tuning.insert(values.silero_voice, tuning);
+                }
+            }
+        },
+    )
+}
+
+fn tuning_row(p: Palette, title: &str) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .flex_wrap()
+        .gap(6.0)
+        .child(el().w(153.0).child(label(title, 13.0, 550.0, p.ink)))
+}
+
+fn rvc_controls(s: &State, editor: &Editor, p: Palette, t: RvcTuning) -> El {
+    let selected = voice(&editor.values);
+    let mut baseline = editor.values.clone();
+    baseline.rvc_tuning.remove(&baseline.silero_voice);
+    let original = voice(&baseline);
+    let sample = RVC_SAMPLE;
+    let ready = s.voice_ready(selected);
+    let mut pitch = tuning_row(p, "Высота в полутонах");
+    for (n, title) in [
+        (-4, "−4"),
+        (-3, "−3"),
+        (-2, "−2"),
+        (-1, "−1"),
+        (0, "0"),
+        (1, "+1"),
+        (2, "+2"),
+        (3, "+3"),
+        (4, "+4"),
+    ] {
+        pitch = pitch.child(tuning_button(p, title, t.pitch == n, move |v| v.pitch = n));
+    }
+    let mut eq = tuning_row(p, "Эквалайзер");
+    for (mode, title) in [
+        (RvcEq::Flat, "Выкл."),
+        (RvcEq::Warm, "Теплее"),
+        (RvcEq::Clear, "Чётче"),
+        (RvcEq::Both, "Теплее и чётче"),
+    ] {
+        eq = eq.child(tuning_button(p, title, t.eq == mode, move |v| v.eq = mode));
+    }
+    col().w_full().gap(9.0)
+        .child(row().w_full().center_y().gap(12.0)
+            .child(button(p, "rvc-back", "‹ К голосам", true, false, |s,_| {
+                s.stop_playback();
+                if let Some(editor) = &mut s.editor {
+                    editor.tuning_open = false;
+                }
+            }))
+            .child(label("Настройка тембра RVC", 16.0, 600.0, p.ink)))
+        .child(rvc_speakers(p, editor))
+        .child(label("У каждого тембра свои настройки. «Живее» меняет сразу все параметры выбранного голоса.",12.5,450.0,p.muted).wrap())
+        .child(tuning_row(p,"Вариант")
+            .child(tuning_button(p,"Исходный", t == RvcTuning::default(), |v| *v = RvcTuning::default()))
+            .child(tuning_button(p,"Живее", t == RvcTuning::LIVELY, |v| *v = RvcTuning::LIVELY)))
+        .child(line(p))
+        .child(tuning_row(p,"Диктор Silero")
+            .child(tuning_button(p,"Евгений", t.source == RvcSource::Eugene, |v| v.source = RvcSource::Eugene))
+            .child(tuning_button(p,"Айдар", t.source == RvcSource::Aidar, |v| v.source = RvcSource::Aidar)))
+        .child(pitch)
+        .child(tuning_row(p,"Диапазон интонации")
+            .child(tuning_button(p,"Обычный",t.range == PitchRange::Normal, |v| v.range = PitchRange::Normal))
+            .child(tuning_button(p,"Шире на 20%",t.range == PitchRange::Wider, |v| v.range = PitchRange::Wider))
+            .child(tuning_button(p,"Шире на 40%",t.range == PitchRange::Wide, |v| v.range = PitchRange::Wide)))
+        .child(eq)
+        .child(tuning_row(p, "Подача")
+            .child(tuning_button(p,"Динамика", t.dynamics, |v| v.dynamics = !v.dynamics))
+            .child(tuning_button(p,"Микропаузы", t.pauses, |v| v.pauses = !v.pauses))
+            .child(tuning_button(p,"Вдох", t.breath, |v| v.breath = !v.breath)))
+        .child(label("Тихий синтетический вдох появляется только в длинных паузах между словами.",12.5,450.0,p.muted).wrap())
+        .child(row().w_full().gap(8.0).flex_wrap()
+            .child(button(p,"rvc-play",if s.playing() {"Остановить звук"} else {"Прослушать"}, ready || s.playing(),true, move |s,_| {
+                if s.playing() {s.stop_playback();} else {s.replay(sample,selected);}
+            }))
+            .child(button(p,"rvc-compare","Сравнить с исходным",ready && !s.playing() && t != RvcTuning::default(),false,move |s,_| s.replay(sample,original))))
+}
+
+fn tts_engines() -> impl Iterator<Item = (TtsEngine, &'static str)> {
+    [
         (TtsEngine::Vosk, "Vosk TTS"),
         (TtsEngine::Silero, "Silero TTS"),
+        (TtsEngine::TinyVocaRu, "tiny-voca-ru"),
+        (TtsEngine::XVibePocketTts, "xVibePocketTTS"),
+        (TtsEngine::Piper, "Piper TTS"),
         (TtsEngine::KokoroRu, "Kokoro RU"),
-        (TtsEngine::Qwen, "Qwen3-TTS"),
         (TtsEngine::QwenRu, "Qwen RU"),
-    ] {
-        if (choice == TtsEngine::Silero && !cfg!(target_os = "macos"))
-            || (matches!(choice, TtsEngine::Qwen | TtsEngine::QwenRu) && !QWEN_SUPPORTED)
-        {
-            continue;
-        }
+        (TtsEngine::Zonos3Mini, "ZONOS3-Mini"),
+    ]
+    .into_iter()
+    .filter(|(engine, _)| match engine {
+        TtsEngine::Silero => cfg!(target_os = "macos"),
+        TtsEngine::QwenRu => QWEN_SUPPORTED,
+        TtsEngine::Zonos3Mini => ZONOS_SUPPORTED,
+        _ => true,
+    })
+}
+
+fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
+    if editor.tuning_open
+        && editor.values.tts_engine == TtsEngine::Silero
+        && let Some(tuning) = editor.values.current_rvc()
+    {
+        return rvc_controls(s, editor, p, tuning);
+    }
+    let mut engines = row().w_full().flex_wrap().gap(8.0);
+    for (choice, title) in tts_engines() {
         engines = engines.child(button(
             p,
             title,
@@ -1039,9 +1636,11 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
                 s.stop_playback();
                 if let Some(editor) = &mut s.editor {
                     editor.values.tts_engine = choice;
-                    if choice == TtsEngine::QwenRu && s.qwen_ru_ready {
-                        let profile = editor.values.qwen_ru_profile;
-                        s.warm(Voice::QwenRu(profile));
+                    if choice == TtsEngine::QwenRu {
+                        let selected = voice(&editor.values);
+                        if s.voice_ready(selected) {
+                            s.warm(selected);
+                        }
                     }
                 }
             },
@@ -1052,89 +1651,143 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
             let has_host = s.profiles.iter().any(|p| p.id == ProfileId::Recording);
             let host = (has_host && editor.values.silero_version == SileroVersion::V56)
                 .then_some((SileroVoice::Host, "Ведущий"));
-            let choices = host.into_iter().chain([
-                (SileroVoice::Xenia, "Xenia"),
-                (SileroVoice::Kseniya, "Kseniya"),
-                (SileroVoice::Baya, "Бая"),
-                (SileroVoice::Aidar, "Айдар"),
-                (SileroVoice::Eugene, "Евгений"),
-            ]);
+            let choices = host.into_iter().chain(SILERO_SPEAKERS);
             let mut list = col().w_full().gap(8.0).child(speaker_choices(
                 p,
                 editor.values.silero_voice,
                 choices,
                 |e, speaker| e.values.silero_voice = speaker,
             ));
-            if editor.values.silero_voice == SileroVoice::Host {
-                let info = if !has_host {
-                    "Не найден образец «Ведущего». Выберите другой голос."
+            let recordings = s.profiles.iter().filter_map(|profile| match profile.id {
+                ProfileId::Custom(id) => Some((SileroVoice::Custom(id), profile.name.as_str())),
+                _ => None,
+            });
+            if editor.values.silero_version == SileroVersion::V56
+                && recordings.clone().next().is_some()
+            {
+                list = list
+                    .child(label("Голоса из библиотеки · OpenVoice", 13.0, 550.0, p.ink))
+                    .child(speaker_choices(
+                        p,
+                        editor.values.silero_voice,
+                        recordings,
+                        |e, speaker| e.values.silero_voice = speaker,
+                    ));
+            }
+            list = list
+                .child(label("Тембр RVC", 13.0, 550.0, p.ink))
+                .child(rvc_speakers(p, editor));
+            if let Some(tuning) = editor.values.current_rvc() {
+                let mode = if tuning == RvcTuning::default() {
+                    "Исходный"
+                } else if tuning == RvcTuning::LIVELY {
+                    "Живее"
                 } else {
-                    "Silero задаёт интонацию, а OpenVoice переносит тембр из записи «Ведущего». Всё работает на этом Mac."
+                    "Свой вариант"
                 };
-                list = list.child(label(info, 12.5, 450.0, p.muted).wrap());
-                if has_host && !s.openvoice_ready {
+                let source = if tuning.source == RvcSource::Aidar {
+                    "Айдар"
+                } else {
+                    "Евгений"
+                };
+                list = list.child(
+                    row()
+                        .w_full()
+                        .gap(9.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(button(
+                            p,
+                            "rvc-tune",
+                            "Настроить тембр",
+                            s.rvc_ready,
+                            false,
+                            |s, _| {
+                                s.stop_playback();
+                                if let Some(editor) = &mut s.editor {
+                                    editor.tuning_open = true;
+                                }
+                            },
+                        ))
+                        .child(label(
+                            format!("{mode} · {source} · {:+} полут.", tuning.pitch),
+                            12.5,
+                            450.0,
+                            p.muted,
+                        )),
+                );
+                if !s.rvc_ready {
+                    let version = editor.values.silero_version;
                     list = list.child(button(
                         p,
-                        "install-host",
-                        "Установить OpenVoice · 161 МБ",
+                        "install-rvc",
+                        "Установить три голоса RVC · 905 МБ",
                         s.installing.is_none(),
                         true,
-                        |s, _| s.install(Install::OpenVoice),
+                        move |s, _| s.install(Install::Rvc(version)),
                     ));
                 }
             }
+            if let Some(id) = editor.values.silero_voice.openvoice_profile()
+                && s.profiles.iter().any(|profile| profile.id == id)
+                && !s.openvoice_ready
+            {
+                list = list.child(button(
+                    p,
+                    "install-openvoice",
+                    "Установить OpenVoice · 161 МБ",
+                    s.installing.is_none(),
+                    true,
+                    |s, _| s.install(Install::OpenVoice),
+                ));
+            }
             list
+        }
+        TtsEngine::Piper => label("Ирина", 13.0, 550.0, p.ink),
+        TtsEngine::TinyVocaRu => speaker_choices(
+            p,
+            editor.values.tiny_voca_ru_voice,
+            TINY_VOCA_SPEAKERS,
+            |e, speaker| e.values.tiny_voca_ru_voice = speaker,
+        ),
+        TtsEngine::QwenRu | TtsEngine::XVibePocketTts | TtsEngine::Zonos3Mini => {
+            profile_library(s, editor, p)
         }
         TtsEngine::KokoroRu => speaker_choices(
             p,
             editor.values.kokoro_ru_voice,
-            [
-                (KokoroRuVoice::Sveta, "Света"),
-                (KokoroRuVoice::Masha, "Маша"),
-                (KokoroRuVoice::Dima, "Дима"),
-            ],
+            KOKORO_RU_SPEAKERS,
             |e, speaker| e.values.kokoro_ru_voice = speaker,
-        ),
-        TtsEngine::QwenRu => profile_library(s, editor, p),
-        TtsEngine::Qwen => speaker_choices(
-            p,
-            editor.values.qwen_voice,
-            [
-                (QwenVoice::Vivian, "Vivian"),
-                (QwenVoice::Ryan, "Ryan"),
-                (QwenVoice::Serena, "Serena"),
-                (QwenVoice::Aiden, "Aiden"),
-                (QwenVoice::UncleFu, "Uncle Fu"),
-                (QwenVoice::OnoAnna, "Ono Anna"),
-                (QwenVoice::Sohee, "Sohee"),
-                (QwenVoice::Eric, "Eric"),
-                (QwenVoice::Dylan, "Dylan"),
-            ],
-            |e, speaker| e.values.qwen_voice = speaker,
         ),
         TtsEngine::Vosk => speaker_choices(
             p,
             editor.values.voice,
-            [
-                (0, "Голос 1"),
-                (1, "Голос 2"),
-                (2, "Голос 3"),
-                (3, "Голос 4"),
-                (4, "Голос 5"),
-            ],
+            VOSK_SPEAKERS,
             |e, speaker| e.values.voice = speaker,
         ),
     };
     let selected = voice(&editor.values);
-    let sample = if editor.values.supports_intonation() {
-        "Ты помнишь тот дом у моря? Мы приехали туда не летом, а ‹осенью›."
+    let sample = if editor.values.supports_smoothing() {
+        crate::app::QWEN_SAMPLE
+    } else if editor.values.supports_intonation()
+        || (editor.values.tts_engine == TtsEngine::Silero && editor.values.silero_voice.is_rvc())
+    {
+        RVC_SAMPLE
     } else {
         VOICE_SAMPLE
     };
-    let library = editor.values.tts_engine == TtsEngine::QwenRu;
-    let mut preview = row().w_full().flex_wrap().gap(8.0);
-    if !library {
-        preview = preview.child(button(
+    let library_preview = matches!(
+        selected,
+        Voice::QwenRu(..)
+            | Voice::Zonos3Mini(_)
+            | Voice::XVibePocketTts {
+                speaker: XVibeVoice::Profile(_)
+            }
+    );
+    let quality_available = editor.values.tts_engine == TtsEngine::Silero
+        && editor.values.silero_voice.openvoice_profile().is_none();
+    let listen = || {
+        button(
             p,
             "voice-preview",
             if s.playing() {
@@ -1151,7 +1804,11 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
                     s.replay(sample, selected);
                 }
             },
-        ));
+        )
+    };
+    let mut preview = row().w_full().flex_wrap().gap(8.0);
+    if !library_preview && !quality_available {
+        preview = preview.child(listen());
     }
     preview = preview.child(button(
         p,
@@ -1188,7 +1845,8 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
     }
     let mut install = col().w_full().gap(7.0);
     for (kind, title, ready) in [
-        (Install::Base, "GigaAM RU и Vosk TTS", s.base_ready),
+        (Install::GigaAm, "GigaAM RU · распознавание", s.gigaam_ready),
+        (Install::Vosk, "Vosk TTS", s.vosk_ready),
         (
             Install::Silero(SileroVersion::V56),
             "Silero TTS 5.6",
@@ -1199,14 +1857,30 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
             "Silero TTS 4.0",
             s.silero_v4_ready,
         ),
+        (Install::Piper, "Piper TTS · Ирина", s.piper_ready),
+        (
+            Install::TinyVocaRu,
+            "tiny-voca-ru · 2 голоса",
+            s.tiny_voca_ru_ready,
+        ),
+        (
+            Install::XVibePocketTts,
+            "xVibePocketTTS",
+            s.xvibe_ready,
+        ),
         (Install::KokoroRu, "Kokoro RU · 3 голоса", s.kokoro_ru_ready),
-        (Install::Qwen, "Qwen3-TTS · 0.6B · MLX", s.qwen_ready),
         (Install::QwenRu, "Qwen RU · 1.7B · MLX", s.qwen_ru_ready),
+        (
+            Install::QwenCompact,
+            "Qwen Base · 0.6B · голоса из записей",
+            s.qwen_compact_ready,
+        ),
         (Install::Kokoro, "Kokoro · английский", s.kokoro_ready),
+        (Install::Zonos3Mini, "ZONOS3-Mini · Metal", s.zonos_ready),
     ] {
         if (matches!(kind, Install::Silero(_)) && !cfg!(target_os = "macos"))
-            || (kind == Install::Qwen && !QWEN_SUPPORTED)
-            || (kind == Install::QwenRu && !QWEN_SUPPORTED)
+            || (matches!(kind, Install::QwenRu | Install::QwenCompact) && !QWEN_SUPPORTED)
+            || (kind == Install::Zonos3Mini && !ZONOS_SUPPORTED)
         {
             continue;
         }
@@ -1260,30 +1934,69 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
                 (SileroVersion::V56, "Silero 5.6"),
                 (SileroVersion::V4, "Silero 4.0"),
             ],
-            |e, version| {
-                e.values.silero_version = version;
-                if version == SileroVersion::V4 && e.values.silero_voice == SileroVoice::Host {
-                    e.values.silero_voice = SileroVoice::Eugene;
-                }
-            },
+            |e, version| select_silero_version(&mut e.values, version),
         ));
     }
-    if !library {
+    if !matches!(
+        editor.values.tts_engine,
+        TtsEngine::QwenRu | TtsEngine::XVibePocketTts | TtsEngine::Zonos3Mini
+    ) {
         panel = panel.child(label("Голос", 13.0, 550.0, p.ink));
     }
     panel = panel.child(speakers);
+    if quality_available {
+        let maximum = if editor.values.silero_voice.is_rvc() {
+            "Максимальное качество · 40 кГц"
+        } else {
+            "Максимальное качество · 48 кГц"
+        };
+        let mut quality = speaker_choices(
+            p,
+            editor.values.silero_max_quality,
+            [(false, "Стандартное · 22,05 кГц"), (true, maximum)],
+            |e, enabled| e.values.silero_max_quality = enabled,
+        );
+        if editor.values.supports_smoothing() {
+            quality = quality.child(button(
+                p,
+                "silero-smooth-eugene",
+                "Сгладить дрожание",
+                true,
+                editor.values.silero_smooth_eugene,
+                |s, _| {
+                    s.stop_playback();
+                    if let Some(editor) = &mut s.editor {
+                        editor.values.silero_smooth_eugene = !editor.values.silero_smooth_eugene;
+                    }
+                },
+            ));
+        }
+        panel = panel.child(quality.child(listen()));
+    }
+    if let Voice::OpenVoice { source, .. } = selected {
+        panel = panel
+            .child(label("Исходный диктор", 13.0, 550.0, p.ink))
+            .child(
+                speaker_choices(p, source, OPENVOICE_SOURCES, |e, source| {
+                    e.values.openvoice_source = source;
+                })
+                .key("openvoice-source-choices"),
+            );
+    }
     if editor.values.supports_intonation() {
         panel = panel
             .child(label("Интонация", 13.0, 550.0, p.ink))
             .child(speaker_choices(
                 p,
-                editor.values.silero_intonation,
-                [
-                    (Intonation::Neutral, "Обычная"),
-                    (Intonation::Conversational, "Разговорная"),
-                    (Intonation::Expressive, "Выразительная"),
-                ],
-                |e, style| e.values.silero_intonation = style,
+                editor.values.intonation(),
+                INTONATIONS,
+                |e, style| {
+                    if e.values.silero_voice.openvoice_profile().is_some() {
+                        e.values.openvoice_intonation = style;
+                    } else {
+                        e.values.silero_intonation = style;
+                    }
+                },
             ));
     }
     panel

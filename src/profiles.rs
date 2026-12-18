@@ -185,7 +185,7 @@ pub fn prepare(path: &Path, speech: &Speech) -> Result<Sample, String> {
     let samples = trim(&samples)?;
     let mono: Vec<f32> = samples.iter().map(|&x| x as f32 / 32768.0).collect();
     let audio = pcm_wave(&resample(&mono, mono.len() * 2 / 3));
-    let transcript = if speech.ready() {
+    let transcript = if speech.gigaam_ready() {
         speech.transcribe(audio).unwrap_or_default()
     } else {
         String::new()
@@ -304,8 +304,9 @@ mod tests {
             let mut pcm = vec![];
             speech
                 .stream_voice(
-                    crate::speech::Voice::QwenRu(profile),
+                    crate::speech::Voice::QwenRu(profile, crate::settings::QwenSize::Ru17),
                     "Добрый день! Как ваши дела?",
+                    true,
                     |data| {
                         pcm.extend(data);
                         true

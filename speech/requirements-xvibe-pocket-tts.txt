@@ -1,0 +1,11 @@
+pocket-tts==3.0.2
+torch==2.8.0
+PyYAML==6.0.5
+numpy==2.2.6
+ruaccent==1.6.0
+onnxruntime==1.32.0
+transformers==5.27.1
+num2words==0.5.14
+pymorphy3==2.0.6
+pymorphy3-dicts-ru==2.4.417150.4580142
+msvc-runtime==14.51.36231 ; sys_platform == "win32"

@@ -7,8 +7,89 @@ from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 
-from engine import Engine, PCM_RATE, silero_pcm, spoken_text, trim_silero_opening
-from silero_text import silero_focus
+from engine import Engine, PCM_RATE, shorten_long_pauses, silero_pcm, spoken_text, trim_silero_opening
+from loudness import smooth_voiced, speech_gain
+from silero_text import natural_ssml, silero_focus
+
+
+class SmoothingTests(unittest.TestCase):
+    def test_silence_short_clips_noise_and_clean_tone_are_unchanged(self):
+        rng = np.random.default_rng(42)
+        for rate in (24000, 48000):
+            for samples in (np.zeros(rate), np.ones(10), rng.normal(0, .1, rate),
+                            .2 * np.sin(2 * np.pi * 100 * np.arange(rate) / rate)):
+                np.testing.assert_array_equal(smooth_voiced(samples, rate), samples)
+
+    def test_periodic_signal_is_steadier_without_moving_the_note(self):
+        for rate in (24000, 48000):
+            t = np.arange(rate) / rate
+            samples = (.2 + .09 * np.sin(2 * np.pi * 32 * t)) * np.sin(2 * np.pi * 100 * t)
+            original = samples.copy()
+            result = smooth_voiced(samples, rate)
+            np.testing.assert_array_equal(samples, original)
+            self.assertEqual(len(result), len(samples))
+            self.assertEqual(np.abs(np.fft.rfft(result)).argmax(), 100)
+            self.assertLess(np.std(result.reshape(100, -1), axis=0).mean(),
+                            np.std(original.reshape(100, -1), axis=0).mean())
+
+    def test_smoothing_only_on_request_for_eugene_v56(self):
+        with (patch("engine.silero_audio", return_value=np.zeros(2400)),
+              patch("loudness.smooth_voiced", side_effect=lambda y, rate: y) as smooth):
+            silero_pcm(None, "Да", "eugene")
+            silero_pcm(None, "Да", "eugene", "silero-v4", smooth=True)
+            silero_pcm(None, "Да", "aidar", smooth=True)
+            smooth.assert_not_called()
+            for out, native in [(22050, 24000), (48000, 48000)]:
+                silero_pcm(None, "Да", "eugene", output_rate=out, smooth=True)
+                self.assertEqual(smooth.call_args.args[1], native)
+            self.assertEqual(smooth.call_count, 2)
+
+
+class NaturalSpeechTests(unittest.TestCase):
+    def test_questions_are_intact_unless_the_speaker_requests_focus(self):
+        question = "Ты помнишь тот дом у моря?"
+        self.assertEqual(silero_focus(question, question, "natural"), question)
+        self.assertIsNone(natural_ssml(question))
+        marked = silero_focus(question, "Ты помнишь тот ‹дом› у моря?", "natural")
+        self.assertEqual(marked, "Ты помнишь тот *дом* у моря?")
+
+    def test_timing_is_local_and_preserves_punctuation_and_stress(self):
+        source = "Он позвонит не завтра, а сегодня. А ты помнишь?"
+        plain = spoken_text(source, for_silero=True)
+        marked = silero_focus(plain, source, "natural")
+        self.assertEqual(natural_ssml(marked),
+                         '<speak>Он позвон+ит не завтра, <prosody rate="96%">а *сегодня*.</prosody> А ты помнишь?</speak>')
+        self.assertIn(' — <break time="80ms"/>', natural_ssml("Главное — слышать друг друга."))
+        self.assertNotIn("<tag>", natural_ssml("Главное — <tag> слышать друг друга."))
+
+    def test_ssml_failure_falls_back_to_the_same_words_without_tags(self):
+        model = Mock()
+        result = Mock()
+        result.numpy.return_value = np.ones(512) * .1
+        model.apply_tts.side_effect = [ValueError("ssml"), result]
+        with patch.dict("sys.modules", torch=MagicMock()):
+            silero_pcm(model, "У двери зам+ок — ключ у меня.", "eugene", natural=True)
+        first, retry = model.apply_tts.call_args_list
+        self.assertIn("<break", first.kwargs["ssml_text"])
+        self.assertEqual(retry.kwargs["text"], "У двери зам+ок — ключ у меня.")
+        self.assertNotIn("ssml_text", retry.kwargs)
+
+    def test_only_long_internal_silence_is_shortened(self):
+        for rate in (24000, 48000):
+            edge = np.zeros(rate)
+            word = np.ones(rate // 10) * .1
+            phrase = np.r_[edge, word, edge[:rate // 4], word]
+            audio = np.r_[phrase, edge, word, edge]
+            np.testing.assert_array_equal(shorten_long_pauses(audio, rate),
+                                          np.r_[phrase, edge[:rate // 2], word, edge])
+
+    def test_dynamic_level_is_bounded_and_preserves_contrast(self):
+        def db(level, reference):
+            return level + 20 * np.log10(speech_gain(level, reference))
+
+        self.assertAlmostEqual(db(-17, None), db(-21, None))
+        self.assertAlmostEqual(db(-17, -19) - db(-21, -19), 2)
+        self.assertAlmostEqual(db(-10, -19) - db(-10, None), 2)
 
 
 class SileroIntonationTests(unittest.TestCase):
@@ -88,3 +169,47 @@ class SileroOpeningTests(unittest.TestCase):
                     self.assertEqual(wav.readframes(wav.getnframes()), expected)
             self.assertEqual([call.args[0].name for call in load.call_args_list],
                              ["v4_ru.pt", "v5_6_ru.pt", "v4_ru.pt"])
+
+
+class SileroQualityTests(unittest.TestCase):
+    def test_quality_can_change_without_reloading_model_or_changing_duration(self):
+        engine = Engine(Path("."))
+        with patch("engine.load_silero") as load, patch.dict("sys.modules", torch=MagicMock()):
+            model = load.return_value
+            model.apply_tts.side_effect = lambda **kw: Mock(
+                numpy=lambda: np.sin(np.arange(kw["sample_rate"]) * .1) * .1)
+            for rate, synthesis in [(22050, 24000), (48000, 48000), (22050, 24000)]:
+                result = engine.synthesize("Привет!", "silero", "eugene", output_rate=rate)
+                self.assertEqual(model.apply_tts.call_args.kwargs["sample_rate"], synthesis)
+                with wave.open(io.BytesIO(base64.b64decode(result))) as wav:
+                    self.assertEqual(wav.getframerate(), rate)
+                    self.assertEqual(wav.getnframes(), rate)
+            load.assert_called_once()
+
+    def test_native_rvc_preserves_40k_and_never_uses_intermediate_pcm(self):
+        engine = Engine(Path("."))
+        engine.rvc = Mock()
+        engine.rvc.stream.return_value = iter([(np.sin(np.arange(40000) * .1) * .1, 40000)])
+        with (patch.dict("sys.modules", rvc=Mock()), patch("engine.load_silero"),
+              patch("engine.silero_audio", return_value=np.sin(np.arange(48000)) * .1) as synth,
+              patch("engine.resample", side_effect=AssertionError("unexpected resampling"))):
+            result = engine.synthesize("Да", "silero", "chonishvili", output_rate=40000,
+                                       tuning={"source": "aidar"})
+        self.assertEqual(synth.call_args.args[2:], ("aidar", "silero", 48000))
+        self.assertEqual(engine.rvc.stream.call_args.args[1], 48000)
+        self.assertTrue(engine.rvc.stream.call_args.kwargs["native"])
+        with wave.open(io.BytesIO(base64.b64decode(result))) as wav:
+            self.assertEqual(wav.getframerate(), 40000)
+            self.assertEqual(wav.getnframes(), 40000)
+
+    def test_maximum_quality_preserves_timing_and_rejects_mismatched_clocks(self):
+        from engine import phrase_pause
+        for rate in [22050, 40000, 48000]:
+            pcm = bytes(rate // 10 * 2) + b"\x00\x10" * 50
+            trimmed = trim_silero_opening(pcm, rate)
+            self.assertEqual(len(trimmed), (round(.012 * rate) + 50) * 2)
+            self.assertEqual(len(phrase_pause(pcm, "Да?", rate)) - len(pcm),
+                             round(.35 * rate) * 2)
+        for speaker, rate in [("host", 48000), ("burunov", 48000), ("xenia", 40000)]:
+            with self.assertRaises(ValueError):
+                Engine(Path(".")).synthesize("Да", "silero", speaker, output_rate=rate)

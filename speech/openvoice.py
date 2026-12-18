@@ -1,4 +1,4 @@
-"""Local OpenVoice V2 tone conversion for the Silero host voice."""
+"""Local OpenVoice V2 tone conversion for Silero voices."""
 
 import time
 import wave
@@ -42,15 +42,20 @@ class Converter:
             return ort.InferenceSession(str(path / name), sess_options=options,
                                         providers=["CPUExecutionProvider"])
 
-        encoder = session("tone_extract.onnx")
-
-        def embedding(wav):
-            result, = encoder.run(None, {"input": spectrum(reference(wav))})
-            return result.reshape(1, 256, 1)
-
-        self.source = embedding(source)
-        self.target = embedding(target)
+        self.encoder = session("tone_extract.onnx")
+        self.select_source(source)
+        self.select_target(target)
         self.decoder = session("tone_color.onnx")
+
+    def embedding(self, wav):
+        result, = self.encoder.run(None, {"input": spectrum(reference(wav))})
+        return result.reshape(1, 256, 1)
+
+    def select_target(self, wav):
+        self.target = self.embedding(wav)
+
+    def select_source(self, wav):
+        self.source = self.embedding(wav)
 
     def convert(self, frames):
         audio, = self.decoder.run(None, {

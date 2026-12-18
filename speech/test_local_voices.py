@@ -1,4 +1,6 @@
 import base64
+import gzip
+from contextlib import closing
 import hashlib
 import io
 import json
@@ -10,10 +12,91 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from local_voices import Qwen, QwenRu, cache_reference_decoder, install_files, reduce_word
+from local_voices import (QwenRu, StressDictionary, cache_reference_decoder, cache_speaker_embedding,
+                          install_files, load_qwen_accent, reduce_word)
 
 
 class LocalVoicesTests(unittest.TestCase):
+    def test_disk_stress_dictionary_keeps_overrides_and_tracks_the_source(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            (path / "dictionary").mkdir()
+            source = path / "dictionary" / "accents.json.gz"
+            for marked in ("з+амок", "зам+ок"):
+                with gzip.open(source, "wt", encoding="utf-8") as f:
+                    json.dump({"замок": marked, "о": "о"}, f)
+                index = StressDictionary(path)
+                with closing(index.db):
+                    self.assertEqual(index.get("замок"), marked)
+                    self.assertIsNone(index.get("нет"))
+                    index.overrides = {"о": "+о"}
+                    self.assertEqual(index.get("о"), "+о")
+
+    def test_compact_avoids_stress_tokens_but_preserves_letters_and_punctuation(self):
+        voice = QwenRu.__new__(QwenRu)
+        voice.accent = None
+        voice.speaker = "eugene"
+        self.assertEqual(voice.prepare_text("Назовёшь зам+ок и мо́ре?"), "Назовёшь замок и море?")
+        self.assertEqual(voice.temperature, 0.75)
+
+    def test_unwritable_index_falls_back_to_full_word_list(self):
+        accent = Mock()
+        with patch("local_voices.StressDictionary", side_effect=PermissionError()):
+            self.assertIs(load_qwen_accent(Path("accent"), accent), accent)
+        accent.load.assert_called_once_with(workdir="accent", omograph_model_size="turbo3.1", use_dictionary=True)
+
+    def test_qwen_limits_only_its_own_stress_sessions_even_on_failure(self):
+        from local_voices import load_qwen_stress_models
+
+        factory = Mock()
+        helper = SimpleNamespace(SessionOptions=factory)
+
+        def load(path, accent):
+            opts = helper.SessionOptions()
+            self.assertIn(opts.intra_op_num_threads, range(1, 5))
+            opts.add_session_config_entry.assert_called_once_with("session.intra_op.allow_spinning", "0")
+            raise OSError("model missing")
+
+        with patch.dict("sys.modules", {"ruaccent": SimpleNamespace(session_helper=helper)}), \
+                patch("local_voices.load_qwen_accent", side_effect=load):
+            with self.assertRaises(OSError):
+                load_qwen_stress_models(Path("."), Mock())
+        self.assertIs(helper.SessionOptions, factory)
+
+    def test_speaker_vector_only_reused_for_same_reference_and_rate(self):
+        compute = Mock(side_effect=lambda audio, sr: object())
+        model = SimpleNamespace(extract_speaker_embedding=compute)
+        cache_speaker_embedding(model)
+        first, other = np.ones(8), np.ones(8)
+        extract = model.extract_speaker_embedding
+        vector = extract(first)
+        self.assertIs(extract(first, sr=24000), vector)
+        self.assertIsNot(extract(other), vector)
+        self.assertIsNot(extract(other, sr=16000), extract(other))
+        self.assertIsNot(extract(first), vector)
+        self.assertEqual(compute.call_count, 5)
+
+    def test_only_eugene_completes_reference_pause_once(self):
+        voice = QwenRu.__new__(QwenRu)
+        voice.speaker = None
+        voice.profiles = Path(".")
+        voice.model = SimpleNamespace(_icl_cache={"old": 1})
+        original = np.arange(20, dtype=np.float32)
+        utils = SimpleNamespace(load_audio=Mock(return_value=original))
+        modules = {"mlx_audio.utils": utils, "mlx": SimpleNamespace(core=np), "mlx.core": np}
+        with patch.dict("sys.modules", modules):
+            voice.select_profile("eugene")
+            ref = voice.ref_audio
+            np.testing.assert_array_equal(ref[:20], original)
+            self.assertEqual(ref.size, 20 + 7680)
+            self.assertFalse(ref[20:].any())
+            self.assertFalse(voice.model._icl_cache)
+            voice.select_profile("eugene")
+            self.assertIs(voice.ref_audio, ref)
+            voice.select_profile("aidar")
+            self.assertIs(voice.ref_audio, original)
+            self.assertEqual(utils.load_audio.call_count, 2)
+
     def test_reference_cache_resets_cursors_and_never_reuses_generated_audio(self):
         class Decoder:
             _transformer_cache = None
@@ -128,6 +211,39 @@ class LocalVoicesTests(unittest.TestCase):
         np.testing.assert_array_equal(pause, silence)
         np.testing.assert_array_equal(last, voice)
 
+    def test_qwen_skips_reference_tick_only_at_start_and_keeps_gain(self):
+        from engine import PCM_RATE, streamed_pcm
+
+        rate = PCM_RATE
+        block = round(0.16 * rate)
+        tick = np.zeros(2 * block)
+        tick[round(0.04 * rate):round(0.05 * rate)] = 0.002
+        tick[-1000:] = np.sin(np.arange(1000) * 0.1) * 0.07
+
+        def render(trim):
+            return list(streamed_pcm([(tick, rate)] * 2, "Да", minimum=0.14,
+                                     refine_gain=True, trim_qwen_gap=trim))
+        original = render(False)
+        quick = render(True)
+        self.assertEqual(len(quick[0]), 2 * block)
+        self.assertEqual(quick[0], original[0][-2 * block:])
+        self.assertEqual(quick[1:], original[1:])
+
+    def test_qwen_preserves_soft_consonants_short_buffers_and_real_pauses(self):
+        from engine import qwen_leading_gap
+
+        audio = np.zeros(3200)
+        audio[400:500] = 0.002
+        audio[2600:] = 0.05
+        self.assertEqual(qwen_leading_gap(audio, 10000), 1600)
+        self.assertEqual(qwen_leading_gap(audio[:2200], 10000), 0)
+        audio[400:500] = 0.02
+        self.assertEqual(qwen_leading_gap(audio, 10000), 0)
+        audio[400:1800] = 0.001
+        self.assertEqual(qwen_leading_gap(audio, 10000), 0)
+        audio[:] = 0
+        self.assertEqual(qwen_leading_gap(audio, 10000), 0)
+
     def test_short_final_block_and_silent_output(self):
         from engine import Engine, PCM_RATE, playback_blocks
 
@@ -200,32 +316,19 @@ class LocalVoicesTests(unittest.TestCase):
 
     def test_only_verified_downloads_are_installed_and_reused(self):
         content = b"weights"
-        manifest = {"qwen": [{"repo": "repo", "revision": "rev", "folder": "",
+        manifest = {"qwen-compact": [{"repo": "repo", "revision": "rev", "folder": "",
                               "files": {"dir/file": [len(content), hashlib.sha256(content).hexdigest()]}}]}
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(Path, "read_text", return_value=json.dumps(manifest)), \
                 patch("local_voices.urlopen", side_effect=[io.BytesIO(b"corrupt"), io.BytesIO(content)]) as fetch:
             target = Path(tmp) / "dir/file"
             with self.assertRaises(ValueError):
-                install_files(Path(tmp), "qwen", Mock())
+                install_files(Path(tmp), "qwen-compact", Mock())
             self.assertFalse(target.exists())
-            install_files(Path(tmp), "qwen", Mock())
-            install_files(Path(tmp), "qwen", Mock())
+            install_files(Path(tmp), "qwen-compact", Mock())
+            install_files(Path(tmp), "qwen-compact", Mock())
             self.assertEqual(target.read_bytes(), content)
             self.assertEqual(fetch.call_count, 2)
-
-    def test_qwen_discards_unfinished_generation(self):
-        voice = Qwen.__new__(Qwen)
-        voice.model = Mock()
-        output = SimpleNamespace(audio=np.ones(32), sample_rate=24000, token_count=12)
-        unfinished = SimpleNamespace(token_count=300)
-        voice.model.generate_custom_voice.side_effect = [[unfinished], [output]]
-        audio, rate = next(voice.generate("Привет!", "ono_anna"))
-        self.assertEqual((len(audio), rate), (32, 24000))
-        self.assertEqual(voice.model.generate_custom_voice.call_count, 2)
-        voice.model.generate_custom_voice.side_effect = [[unfinished], [unfinished]]
-        with self.assertRaises(ValueError):
-            list(voice.generate("Привет!", "vivian"))
 
     def test_punctuation_and_stress_for_russian_models(self):
         from engine import spoken_text

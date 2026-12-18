@@ -1,0 +1,25 @@
+--- a/src/server/main.cpp
++++ b/src/server/main.cpp
+@@ -40,6 +40,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #ifndef _WIN32
+@@ -438,6 +439,14 @@
+ 
+ #ifndef ZONOS3_APP_EMBED
+ int main(int argc, char ** argv) {
++    // The parent holds stdin open for the lifetime of its server process.
++    // EOF also arrives if the application is terminated without cleanup.
++    if (std::getenv("EFIR_MONITOR_STDIN")) {
++        std::thread([] {
++            while (std::getchar() != EOF) {}
++            std::_Exit(0);
++        }).detach();
++    }
+     return zonos3_server_main(argc, argv, nullptr);
+ }
+ #endif

@@ -268,12 +268,14 @@ FOCUS_CUES = (
 
 def silero_focus(text, source, intonation):
     """Add at most one gentle focus or stronger emphasis per passage."""
-    if intonation not in ("conversational", "expressive"):
+    if intonation not in ("conversational", "expressive", "natural"):
         return text
     plain = text.lower().replace("+", "")
     candidates = [word.lower().replace("\u0301", "") for word in FOCUS_WORD.findall(source)]
     if not candidates and "‹" not in source:
-        for cue in FOCUS_CUES:
+        # In natural speech only a clear contrast justifies automatic focus.
+        # Let the model infer the question contour from the whole sentence.
+        for cue in (FOCUS_CUES[:1] if intonation == "natural" else FOCUS_CUES):
             if match := cue.search(plain):
                 candidates.append(match[1])
                 break
@@ -294,9 +296,38 @@ def silero_focus(text, source, intonation):
         hyphens = ("-", "‐", "‑")
         if before.endswith(hyphens) or after.startswith(hyphens):
             continue
-        star = "*" if intonation == "conversational" else "**"
+        star = "**" if intonation == "expressive" else "*"
         return before + star + hit[0] + star + after
     return text
+
+
+def natural_ssml(text):
+    """Use only internally generated markup. Leave unmarked speech to Silero."""
+    from xml.sax.saxutils import escape
+
+    # Keep a question intact. Slow only a short contrast or explanation,
+    # never the remaining sentences in the same model call.
+    parts = re.split(r'(?<=[.!?])\s+', text)
+    segments = []
+    changed = False
+    for part in parts:
+        match = re.search(r'(?:\s+[—–]\s+|:\s+|,\s+(?=а\s+\*))', part)
+        if not match or "?" in part or not 1 <= len(part[match.end():].split()) <= 10:
+            segments.append(escape(part))
+            continue
+        lead, tail = part[:match.start()], part[match.end():]
+        if not lead.strip() or lead.count("*") % 2:
+            segments.append(escape(part))
+            continue
+        # Silero uses punctuation to place the break. Removing it can turn
+        # the same short SSML pause into a full stop of over a second.
+        pause = "" if match[0].startswith(",") else '<break time="80ms"/>'
+        segments.append(f'{escape(lead + match[0])}{pause}'
+                        f'<prosody rate="96%">{escape(tail)}</prosody>')
+        changed = True
+    if changed:
+        return "<speak>" + " ".join(segments) + "</speak>"
+    return None
 
 
 def silero_hints(text):

@@ -82,15 +82,74 @@ def peak_filters():
     return filters
 
 
-def normalize_speech(samples, rate):
+def smooth_voiced(samples, rate):
+    """Blend neighbouring pitch periods only in stable voiced parts of Eugene's speech."""
+    # Analyse 40 ms frames at 8 kHz, keeping the original waveform for synthesis.
+    step = rate // 8000
+    hop, length = 40, 320
+    if rate not in (24000, 48000) or samples.size < length * step:
+        return samples
+    signal = samples[:samples.size // step * step].reshape(-1, step).mean(axis=1)
+    frames = np.lib.stride_tricks.sliding_window_view(signal, length)[::hop]
+    frames = frames - frames.mean(axis=1, keepdims=True)
+
+    # Normalized autocorrelation at lags of 4.5–15 ms (roughly 67–222 Hz).
+    # Padding to 512 prevents circular overlap for all lags we use.
+    lags = np.arange(35, 122)
+    spectrum = np.fft.rfft(frames, 512)
+    cross = np.fft.irfft(spectrum * spectrum.conj(), 512)[:, lags]
+    energy = np.cumsum(frames ** 2, axis=1)
+    norm = energy[:, -1:] + energy[:, -1 - lags] - energy[:, lags - 1]
+    corr = 2 * cross / np.maximum(norm, 1e-8)
+    peak = np.argmax(corr[:, 1:-1], axis=1) + 1
+    row = np.arange(len(peak))
+    confidence = corr[row, peak]
+    left, right = corr[row, peak - 1], corr[row, peak + 1]
+    delta = (right - left) / (2 * np.maximum(2 * confidence - left - right, 1e-6))
+    period = np.rint((lags[peak] + np.clip(delta, -.5, .5)) * step).astype(int)
+
+    # Skip silence, rapid transitions, noisy consonants and already regular vowels.
+    consistent = np.abs(np.diff(peak)) <= 6
+    stable = np.r_[False, consistent] & np.r_[consistent, False]
+    strength = .4 * np.clip((confidence - .42) / .23, 0, 1) * np.clip((.995 - confidence) / .15, 0, 1)
+    active = np.flatnonzero(stable & (energy[:, -1] > length * .01 ** 2) & (strength > 0))
+    if not active.size:
+        return samples
+
+    # The two sets of alternating Hann windows overlap by half. Read both
+    # neighbours from the untouched signal, without resampling or shifting pitch.
+    half = hop * step
+    window = np.hanning(2 * half + 1)[:-1]
+    result = samples.copy()
+    for parity in (0, 1):
+        indices = active[active % 2 == parity]
+        center = (length // 2 + indices[:, None] * hop) * step
+        positions = center + np.arange(-half, half)
+        lag = period[indices, None]
+        current = samples[positions]
+        adjacent = (samples[positions - lag] + samples[positions + lag]) * .5
+        # A local energy mismatch indicates an attack or a fading syllable.
+        power = (adjacent ** 2 + current ** 2).sum(axis=1)
+        similarity = 2 * (adjacent * current).sum(axis=1) / np.maximum(power, 1e-9)
+        weight = strength[indices] * np.clip((similarity - .35) / .35, 0, 1)
+        result[positions] += (adjacent - current) * weight[:, None] * window
+    return result
+
+
+def speech_gain(level, reference=None, target=TARGET_LUFS):
+    # Keep half the difference from a typical phrase, bounded for outliers.
+    offset = 0 if reference is None else max(-2, min(2, (level - reference) / 2))
+    return 10 ** (min(12, target + offset - level) / 20)
+
+
+def normalize_speech(samples, rate, *, reference=None):
     if not samples.size:
         return samples
     loudness = speech_loudness(samples, rate)
     if loudness is None:
         return samples
 
-    gain_db = min(12, TARGET_LUFS - loudness)
-    leveled = limit_peaks(samples * 10 ** (gain_db / 20), rate)
+    leveled = limit_peaks(samples * speech_gain(loudness, reference), rate)
     # Check between sample points as well as at the original sample positions.
     true_peak = max(np.max(np.abs(leveled)), *(
         np.max(np.abs(np.convolve(leveled, weights))) for weights in peak_filters()

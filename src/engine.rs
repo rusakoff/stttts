@@ -12,7 +12,9 @@ use crate::go::{self, Message, Model, Usage};
 use crate::live_voice::PauseHint;
 use crate::microphone::{LiveMicEvent, Microphone};
 use crate::settings::{
-    KeySource, QWEN_SUPPORTED, Settings, SileroVersion, SileroVoice, Store, TtsEngine,
+    KeySource, QWEN_SUPPORTED, Settings, SileroVersion,
+    Store,
+    TtsEngine, ZONOS_SUPPORTED,
 };
 use crate::speech::{Progress, Speech, Voice};
 #[cfg(target_os = "macos")]
@@ -22,13 +24,19 @@ pub type ResultOf<T> = Result<T, String>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Install {
-    Base,
+    GigaAm,
+    Vosk,
     Silero(SileroVersion),
     OpenVoice,
+    Rvc(SileroVersion),
     Kokoro,
+    Piper,
+    TinyVocaRu,
+    XVibePocketTts,
     KokoroRu,
-    Qwen,
     QwenRu,
+    QwenCompact,
+    Zonos3Mini,
 }
 
 pub enum Event {
@@ -42,8 +50,8 @@ pub enum Event {
     Installed(Install, ResultOf<()>),
     Delta(u32, String),
     Reply(u32, ResultOf<String>),
-    OpeningReady(u32),
-    StreamStarted(u32, mpsc::Receiver<Vec<u8>>),
+    ContextReady(u32, u32),
+    StreamStarted(u32, u32, mpsc::Receiver<Vec<u8>>),
     Synthesized(u32, ResultOf<Option<Vec<u8>>>),
     Playing(u32, ResultOf<()>),
     Played(u32, u32),
@@ -238,19 +246,25 @@ impl Engine {
             events.send(Event::InstallProgress(kind, progress));
         };
         match kind {
-            Install::Base => self.speech.setup(progress),
+            Install::GigaAm => self.speech.setup_gigaam(progress),
+            Install::Vosk => self.speech.setup_vosk(progress),
             Install::Silero(version) => self.speech.setup_silero(version, progress),
+            Install::Rvc(version) => self.speech.setup_rvc(version, progress),
             Install::OpenVoice => self.speech.setup_openvoice(progress),
             Install::Kokoro => self.speech.setup_kokoro(progress),
+            Install::Piper => self.speech.setup_piper(progress),
+            Install::TinyVocaRu => self.speech.setup_tiny_voca_ru(progress),
+            Install::XVibePocketTts => self.speech.setup_xvibe(progress),
             Install::KokoroRu => self.speech.setup_kokoro_ru(progress),
             Install::QwenRu => self.speech.setup_qwen_ru(progress),
-            Install::Qwen => self.speech.setup_qwen(progress),
+            Install::QwenCompact => self.speech.setup_qwen_compact(progress),
+            Install::Zonos3Mini => self.speech.setup_zonos(progress),
         }
     }
 
     pub fn start_live(self: &Arc<Self>, id: u32, events: Events, quick: bool) -> ResultOf<()> {
         self.key()?;
-        if !self.speech.ready() {
+        if !self.speech.gigaam_ready() {
             return Err("Сначала установите голосовые модели в настройках.".into());
         }
         // Reserve room for four final recordings and at most one speculative job.
@@ -346,21 +360,39 @@ impl Engine {
 
 pub fn voice(settings: &Settings) -> Voice {
     match settings.tts_engine {
-        TtsEngine::Silero if cfg!(target_os = "macos") => match settings.silero_voice {
-            SileroVoice::Host => Voice::HOST,
-            speaker => Voice::Silero {
-                speaker,
-                version: settings.silero_version,
-                intonation: settings.silero_intonation,
-            },
+        TtsEngine::Silero if cfg!(target_os = "macos") => {
+            let speaker = settings.silero_voice;
+            if let Some(profile) = speaker.openvoice_profile() {
+                Voice::OpenVoice {
+                    profile,
+                    source: settings.openvoice_source,
+                    intonation: settings.openvoice_intonation,
+                }
+            } else {
+                Voice::Silero {
+                    speaker,
+                    version: settings.silero_version,
+                    intonation: settings.silero_intonation,
+                    tuning: settings.current_rvc(),
+                    maximum: settings.silero_max_quality,
+                    smooth: settings.supports_smoothing() && settings.silero_smooth_eugene,
+                }
+            }
+        }
+        TtsEngine::Piper => Voice::Piper,
+        TtsEngine::TinyVocaRu => Voice::TinyVocaRu {
+            speaker: settings.tiny_voca_ru_voice,
+        },
+        TtsEngine::XVibePocketTts => Voice::XVibePocketTts {
+            speaker: settings.xvibe_voice,
         },
         TtsEngine::KokoroRu => Voice::KokoroRu {
             speaker: settings.kokoro_ru_voice,
         },
-        TtsEngine::QwenRu if QWEN_SUPPORTED => Voice::QwenRu(settings.qwen_ru_profile),
-        TtsEngine::Qwen if QWEN_SUPPORTED => Voice::Qwen {
-            speaker: settings.qwen_voice,
-        },
+        TtsEngine::QwenRu if QWEN_SUPPORTED => {
+            Voice::QwenRu(settings.qwen_ru_profile, settings.qwen_size)
+        }
+        TtsEngine::Zonos3Mini if ZONOS_SUPPORTED => Voice::Zonos3Mini(settings.zonos_profile),
         _ => Voice::Vosk {
             speaker: settings.voice,
         },

@@ -1,11 +1,13 @@
-"""Russian Kokoro (ONNX) and Qwen3-TTS CustomVoice (MLX)."""
+"""Local Russian and multilingual speech models."""
 
 import hashlib
+from contextlib import closing
 import json
 import os
 import re
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 from urllib.request import urlopen
 
 # The installer below is the only network path. Tokenizers also receive local paths.
@@ -33,7 +35,7 @@ def install_files(root, name, emit):
                 # Keep completed assets on interruption, never expose partial weights.
                 tmp = Path(staging) / "asset"
                 checksum = hashlib.sha256()
-                with urlopen(f"{url}/{filename}?download=true", timeout=90) as src_file, tmp.open("wb") as file:
+                with urlopen(f"{url}/{quote(filename)}?download=true", timeout=90) as src_file, tmp.open("wb") as file:
                     while data := src_file.read(1024 * 1024):
                         file.write(data)
                         checksum.update(data)
@@ -124,45 +126,70 @@ class KokoroRu:
             yield audio.reshape(-1), 24000
 
 
-class Qwen:
-    attempts = ((None, 1.15), (None, 1.25))
-
+class TinyVocaRu:
     def __init__(self, path):
-        from mlx_audio.tts.utils import load_model
+        from tiny_voca_ru.infer import OnnxSynthesizer
 
-        self.model = load_model(str(path))
+        self.model = OnnxSynthesizer(path / "onnx", providers=["CPUExecutionProvider"])
 
     def generate(self, text, speaker):
-        yield from self.synthesize(text, self.model.generate_custom_voice, speaker=speaker,
-                                   language="russian", temperature=0.9)
+        result = self.model.synthesize(text, voice=speaker, stress="lite")
+        yield result.audio, result.sample_rate
 
-    def synthesize(self, text, method, *, min_seconds=0, **options):
-        import numpy as np
 
-        # A run without an end token can contain long loops. Retry once with
-        # stronger repetition control instead of playing an unfinished clip.
-        limit = 36 + (len(text) * 3 // 2)
-        best, duration = None, 0
-        for seed, penalty in self.attempts:
-            if seed is not None:
-                import mlx.core as mx
+XVIBE_VOICES = {
+    "male_authoritative": "voice_1_male_authoritative.safetensors",
+    "female_silky": "voice_2_female_silky.safetensors",
+    "male_deep": "voice_3_male_deep.safetensors",
+}
 
-                mx.random.seed(seed)
-            if best is not None:
-                # Early stop, not a loop. Only vary the sampling seed.
-                penalty = self.attempts[0][1]
-            results = list(method(text=text, max_tokens=limit, repetition_penalty=penalty, **options))
-            if not results or results[-1].token_count >= limit:
-                continue
-            seconds = sum(result.audio.size / result.sample_rate for result in results)
-            if seconds > duration:
-                best, duration = results, seconds
-            if duration >= min_seconds:
-                break
-        if not best:
-            raise ValueError("Qwen3-TTS не завершила фразу. Попробуйте другой голос.")
-        for result in best:
-            yield np.asarray(result.audio).reshape(-1), result.sample_rate
+
+class XVibePocketTts:
+    def __init__(self, path):
+        from pocket_tts import TTSModel
+        import torch
+        import yaml
+
+        torch.set_num_threads(2)
+        config = yaml.safe_load((path / "config.yaml").read_text(encoding="utf-8"))
+        config["weights_path"] = str(path / "model" / "model.safetensors")
+        config["flow_lm"]["lookup_table"]["tokenizer_path"] = str(path / "model" / "tokenizer.model")
+        with tempfile.TemporaryDirectory() as directory:
+            local_config = Path(directory) / "config.yaml"
+            local_config.write_text(yaml.safe_dump(config), encoding="utf-8")
+            self.model = TTSModel.load_model(config=local_config, eos_threshold=-1.0).eval()
+        self.path = path
+        self.profiles = path.parent.parent / "profiles"
+        self.speaker = None
+        self.state = None
+        self.accent = load_accent(path.parent / "kokoro-ru" / "accent")
+
+    def prepare_speaker(self, speaker):
+        if self.state is None or speaker != self.speaker:
+            if speaker in XVIBE_VOICES:
+                audio = self.path / "voices" / XVIBE_VOICES[speaker]
+            else:
+                audio = voice_recording(self.profiles, speaker)
+            self.state = self.model.get_state_for_audio_prompt(audio)
+            self.speaker = speaker
+        return self.state
+
+    def inputs(self, text, speaker):
+        from silero_text import accentuate
+
+        marked = accentuate(text, self.accent).replace("ё\u0301", "ё").replace("Ё\u0301", "Ё")
+        return self.prepare_speaker(speaker), marked
+
+    def generate(self, text, speaker):
+        state, marked = self.inputs(text, speaker)
+        audio = self.model.generate_audio(state, marked)
+        yield audio.detach().numpy(), self.model.sample_rate
+
+    def stream(self, text, speaker):
+        state, marked = self.inputs(text, speaker)
+        with closing(self.model.generate_audio_stream(state, marked)) as chunks:
+            for audio in chunks:
+                yield audio.detach().numpy(), self.model.sample_rate
 
 
 def cache_reference_decoder(decoder):
@@ -206,60 +233,218 @@ def cache_reference_decoder(decoder):
     owner.streaming_step = decode
 
 
-class QwenRu(Qwen):
-    """Russian stress fine-tune conditioned on a local audio/transcript pair."""
+def cache_speaker_embedding(model):
+    """Keep only the current immutable MLX reference and its speaker vector."""
+    extract = getattr(model, "extract_speaker_embedding", None)
+    if extract is None:
+        return
+    cached = None
+
+    def embedding(audio, sr=24000):
+        nonlocal cached
+        if cached is None or cached[0] is not audio or cached[1] != sr:
+            cached = (audio, sr, extract(audio, sr=sr))
+        return cached[2]
+
+    model.extract_speaker_embedding = embedding
+
+
+class StressDictionary:
+    """Keep RUAccent's full word list on disk instead of millions of Python strings."""
+
+    def __init__(self, path):
+        import gzip
+        import sqlite3
+
+        source = path / "dictionary" / "accents.json.gz"
+        with source.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        index = path / f"stress-v1-{digest}.sqlite"
+        if not index.exists():
+            # Only publish a complete database, including on concurrent first starts.
+            with tempfile.TemporaryDirectory(dir=path) as staging:
+                tmp = Path(staging) / "index"
+                with gzip.open(source, "rt", encoding="utf-8") as f:
+                    words = json.load(f)
+                with closing(sqlite3.connect(tmp)) as db:
+                    db.execute("CREATE TABLE stress (word TEXT PRIMARY KEY, marked TEXT) WITHOUT ROWID")
+                    db.executemany("INSERT INTO stress VALUES (?, ?)", words.items())
+                    db.commit()
+                tmp.replace(index)
+        # Initialized on a loader thread and then read only by the speech worker.
+        self.overrides = {}
+        self.db = sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True,
+                                  check_same_thread=False)
+        self.db.execute("SELECT word FROM stress LIMIT 1").fetchone()
+
+    def get(self, word, default=None):
+        if word in self.overrides:
+            return self.overrides[word]
+        row = self.db.execute("SELECT marked FROM stress WHERE word = ?", (word,)).fetchone()
+        return row[0] if row else default
+
+
+def load_qwen_stress_models(path, accent):
+    # RUAccent 1.6 constructs four ONNX sessions without exposing session
+    # options. Limit their CPU pools during loading in the dedicated worker.
+    # Otherwise idle threads keep spinning during the first MLX decoder step.
+    from ruaccent import session_helper
+
+    factory = session_helper.SessionOptions
+
+    def options():
+        opts = factory()
+        opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        return opts
+
+    session_helper.SessionOptions = options
+    try:
+        return load_qwen_accent(path, accent)
+    finally:
+        session_helper.SessionOptions = factory
+
+
+def load_qwen_accent(path, accent):
+    import gzip
+    import sqlite3
+
+    try:
+        words = StressDictionary(path)
+        # RUAccent 1.6 loads the entire JSON unconditionally. Give its standard
+        # loader a temporary view with just the built-in overrides in memory.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "nn").symlink_to((path / "nn").resolve())
+            dictionary = root / "dictionary"
+            dictionary.mkdir()
+            for name in ("yo_words", "yo_homographs", "omographs"):
+                filename = name + ".json.gz"
+                (dictionary / filename).symlink_to((path / "dictionary" / filename).resolve())
+            with gzip.open(dictionary / "accents.json.gz", "wb") as f:
+                f.write(b"{}")
+            load_accent(root, accent)
+        accent.workdir = str(path)
+        words.overrides = accent.accents
+        accent.accents = words
+        return accent
+    except (OSError, sqlite3.Error):
+        # A read-only installation or a damaged index must not disable speech.
+        return load_accent(path, accent)
+
+
+def voice_recording(profiles, speaker):
+    if speaker in ("aidar", "eugene", "xenia", "baya"):
+        return Path(__file__).with_name("presets") / f"{speaker}.wav"
+    if speaker == "recording":
+        return profiles / "recording.wav"
+    if isinstance(speaker, str) and re.fullmatch(r"[a-f0-9]{32}", speaker):
+        return profiles / speaker / "recording.wav"
+    raise ValueError("Неизвестный голос из библиотеки.")
+
+
+def voice_reference(profiles, speaker):
+    audio = voice_recording(profiles, speaker)
+    transcript = audio.with_suffix(".txt").read_text(encoding="utf-8").strip()
+    if not transcript:
+        raise ValueError("Нет расшифровки образца голоса.")
+    return audio, transcript
+
+
+class QwenRu:
+    """Qwen RU 1.7B or Base 0.6B conditioned on a local audio/transcript pair."""
 
     # A dedicated worker makes sampling independent of previous passages.
     # MLX clamps the penalty to at least 1.5 when using reference audio.
     attempts = ((42, 1.5), (7, 1.6))
 
     def __init__(self, path):
+        import mlx.core as mx
+        from mlx_audio.tts.utils import load_model
+
+        # Cap reusable Metal buffers only. Active model weights are unaffected.
+        mx.set_cache_limit(96 * 1024**2)
         self.profiles = path.parent.parent / "profiles"
         self.speaker = None
-        from concurrent.futures import ThreadPoolExecutor
-        # Both packages lazily import transformers. Finish its initialization
-        # here before loading the two sets of weights on separate threads.
-        from ruaccent import RUAccent
+        if path.name == "qwen-compact":
+            self.accent = None
+            self.model = load_model(str(path))
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            # Both packages lazily import transformers. Finish its initialization
+            # here before loading the two sets of weights on separate threads.
+            from ruaccent import RUAccent
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            loading = pool.submit(load_accent, path.parent / "kokoro-ru" / "accent", RUAccent())
-            super().__init__(path)
-            self.accent = loading.result()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                loading = pool.submit(load_qwen_stress_models, path.parent / "kokoro-ru" / "accent", RUAccent())
+                self.model = load_model(str(path))
+                self.accent = loading.result()
         cache_reference_decoder(self.model.speech_tokenizer.decoder)
+        cache_speaker_embedding(self.model)
+
+    def synthesize(self, text, method, *, min_seconds=0, **options):
+        import numpy as np
+
+        # A run without an end token can contain long loops. Retry once with
+        # stronger repetition control instead of playing an unfinished clip.
+        limit = 36 + (len(text) * 3 // 2)
+        best, duration = None, 0
+        for seed, penalty in self.attempts:
+            if seed is not None:
+                import mlx.core as mx
+
+                mx.random.seed(seed)
+            if best is not None:
+                # Early stop, not a loop. Only vary the sampling seed.
+                penalty = self.attempts[0][1]
+            results = list(method(text=text, max_tokens=limit, repetition_penalty=penalty, **options))
+            if not results or results[-1].token_count >= limit:
+                continue
+            seconds = sum(result.audio.size / result.sample_rate for result in results)
+            if seconds > duration:
+                best, duration = results, seconds
+            if duration >= min_seconds:
+                break
+        if not best:
+            raise ValueError("Qwen RU не завершила фразу. Попробуйте другой голос.")
+        for result in best:
+            yield np.asarray(result.audio).reshape(-1), result.sample_rate
 
     @property
     def temperature(self):
         # The low-pitched Eugene reference flattens questions at 0.75.
         # Keep the more conservative sampling for imported recordings.
-        return 0.86 if self.speaker == "eugene" else 0.75
+        return 0.86 if self.speaker == "eugene" and self.accent is not None else 0.75
+
+    def prepare_text(self, text):
+        from silero_text import accentuate
+
+        # The 0.6B Base checkpoint mispronounces combining stress marks.
+        if self.accent is None:
+            return text.replace("+", "").replace("\u0301", "")
+        return accentuate(text, self.accent)
 
     def select_profile(self, speaker):
         if speaker == self.speaker and speaker:
             return
         from mlx_audio.utils import load_audio
 
-        if speaker in ("aidar", "eugene", "xenia", "baya"):
-            stem = Path(__file__).with_name("presets") / speaker
-        elif speaker == "recording":
-            stem = self.profiles / "recording"
-        elif isinstance(speaker, str) and re.fullmatch(r"[a-f0-9]{32}", speaker):
-            stem = self.profiles / speaker / "recording"
-        else:
-            raise ValueError("Неизвестный голос Qwen RU.")
-        transcript = stem.with_suffix(".txt").read_text(encoding="utf-8").strip()
-        if not transcript:
-            raise ValueError("Нет расшифровки образца голоса.")
-        audio = load_audio(str(stem.with_suffix(".wav")), sample_rate=24000)
+        reference, transcript = voice_reference(self.profiles, speaker)
+        audio = load_audio(str(reference), sample_rate=24000)
+        if speaker == "eugene":
+            # Complete the pause after the reference inside the prompt, so
+            # the autoregressive decoder starts closer to the first phoneme.
+            import mlx.core as mx
+
+            audio = mx.concatenate([audio, mx.zeros((7680,), dtype=audio.dtype)])
         # Drop the old reference codes, but keep the MLX model and RUAccent.
         if hasattr(self.model, "_icl_cache"):
             self.model._icl_cache.clear()
         self.ref_text, self.ref_audio, self.speaker = transcript, audio, speaker
 
     def generate(self, text, speaker):
-        from silero_text import accentuate
-
         self.select_profile(speaker)
-        marked = accentuate(text, self.accent)
+        marked = self.prepare_text(text)
         # A normal end token can still mean the last sentence was skipped.
         # Above 20 characters/s, try once more and keep the longer complete
         # take. Exclude stress marks from the estimate.
@@ -272,10 +457,9 @@ class QwenRu(Qwen):
     def stream(self, text, speaker):
         import mlx.core as mx
         import numpy as np
-        from silero_text import accentuate
 
         self.select_profile(speaker)
-        marked = accentuate(text, self.accent)
+        marked = self.prepare_text(text)
         # When repeating the reference verbatim the primary seed can stop
         # at the end of the quote. Use the recovery seed up front in that case.
         def words(value):
@@ -301,4 +485,10 @@ class QwenRu(Qwen):
             raise ValueError("Модель не вернула звук.")
 
 
-MODELS = {"kokoro-ru": KokoroRu, "qwen": Qwen, "qwen-ru": QwenRu}
+MODELS = {
+    "kokoro-ru": KokoroRu,
+    "tiny-voca-ru": TinyVocaRu,
+    "xvibe-pocket-tts": XVibePocketTts,
+    "qwen-ru": QwenRu,
+    "qwen-compact": QwenRu,
+}

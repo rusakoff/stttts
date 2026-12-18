@@ -1,4 +1,108 @@
 {
+  "gigaam": [
+    {
+      "files": {
+        "model.int8.onnx": [224893668, "784d77aaa7a0899a247e72c71d667792087ee4dec985db1f57961767a5f6014f"],
+        "tokens.txt": [2007, "142de7570b3de5b3035ce111a89c228e80e6085273731d944093ddf24fa539cd"]
+      },
+      "repo": "nocmt/GigaAM-v3-E2E-CTC-int8-ONNX",
+      "revision": "0928919f7df949871b507e16497b9e8cff7d0c6b",
+      "folder": ""
+    }
+  ],
+  "zonos3-mini": [
+    {
+      "files": {
+        "gguf/backbone-ptq.gguf": [663150624, "66fceb6d73a8c30bde80249e4112bb308380ab7f3384fa11c8e4048115e4ceec"],
+        "gguf/zac-keep2.gguf": [452325440, "834e5b70b88294afc3c702a478487e0664dcc6b574c16fc6167d72444aabeafd"],
+        "gguf/spk-encoder.gguf": [45385728, "9539f340b70be246005403b9c254732e180e85e0b3c57fb1973f0d6bc6c59bdc"]
+      },
+      "repo": "Zyphra/ZONOS3-Mini",
+      "revision": "8843977b1f3340c2bd8d7082692809ad5189e33c",
+      "folder": ""
+    }
+  ],
+  "rvc": [
+    {
+      "files": {
+        "hubert_v2.onnx": [
+          377777884,
+          "aef9b698f2c1a6ee948090d4b46ae3149f0c1dada90f275daca9150d924aca5d"
+        ],
+        "rmvpe_model.onnx": [
+          361688024,
+          "0bd74d301de1494ff4aa989394c4832af290ea68dea3f9e092460f0ecdbbe9a1"
+        ]
+      },
+      "repo": "Kilvoctu/rvc",
+      "revision": "42426c54d5e09c6f0d0dd0e63508e91e91e94df5",
+      "folder": ""
+    },
+    {
+      "files": {
+        "rvc-big-ru-voice-pack/Актеры дублежа/Александр Клюквин/Александр Клюквин.pth": [
+          55226492,
+          "47a92161f2b84c647398a923e45d8af97bbc12c7498cfe586714c0a6e8a53f22"
+        ]
+      },
+      "repo": "niobures/RVC-Models",
+      "revision": "4d174cf0b72edfcdba74c8510bdc894a2dd53b3c",
+      "folder": "",
+      "speaker": "klyukvin"
+    },
+    {
+      "files": {
+        "rvc-big-ru-voice-pack/Актеры дублежа/Сергей Бурунов/Сергей Бурунов.pth": [
+          55225574,
+          "564003eafc35495dfe6ea9c8a658480c493c8fcc697238ac7ec2c71f68657c82"
+        ]
+      },
+      "repo": "niobures/RVC-Models",
+      "revision": "4d174cf0b72edfcdba74c8510bdc894a2dd53b3c",
+      "folder": "",
+      "speaker": "burunov"
+    },
+    {
+      "files": {
+        "rvc-big-ru-voice-pack/Актеры дублежа/Сергей Чонишвили_3/Chonishvili.pth": [
+          55228787,
+          "6bd87c66d01fd6e29561fc24987c9e2ff7e9625c33c3b651263076941133d036"
+        ]
+      },
+      "repo": "niobures/RVC-Models",
+      "revision": "4d174cf0b72edfcdba74c8510bdc894a2dd53b3c",
+      "folder": "",
+      "speaker": "chonishvili"
+    }
+  ],
+  "xvibe-pocket-tts": [
+    {
+      "files": {
+        "config.yaml": [1068, "62cd0200a811ce8822970b81a8b66eb8d80b239bf7d10fa98003066d00b68323"],
+        "model/model.safetensors": [442129312, "4f216a0d18b716b219a0a348d4f3584e4a1451ba6432ace329b7b53c3b6d9b5a"],
+        "model/tokenizer.model": [332132, "ad635e17cbfe7d59a016f4e14abbd62e72c09c1c409781bc3b34350dabacba60"],
+        "voices/voice_1_male_authoritative.safetensors": [5064504, "ddd2152c9228ae181fa8bf44c2c1986bb6274686bf7b50ea83c07610f445affd"],
+        "voices/voice_2_female_silky.safetensors": [4425520, "1b6a95a6b54f11ef42f4cdd0bffa11998eba05595076bf72dd85e777b1e8112b"],
+        "voices/voice_3_male_deep.safetensors": [5506872, "ac3e56cca5b91cb9d835bff540839f10ba58e57ea94ff143d6b5bbee9ee96881"]
+      },
+      "repo": "genvoice/xVibePocketTTS",
+      "revision": "ac4f9f11eb4a110964c75a1e6f4104005455ac18",
+      "folder": ""
+    }
+  ],
+  "tiny-voca-ru": [
+    {
+      "files": {
+        "LICENSE": [11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"],
+        "NOTICE": [1167, "b4aa174906ece3851ad63e42f219e00ea289a30ffc37b8d11b812de15b60e3dd"],
+        "onnx/model.json": [928, "7d2e5e81352cc4bf84dad569dc52ce5d1e444e3010685564bdb68b38c68d5ee7"],
+        "onnx/model.onnx": [21398935, "52427c7cba5cd0ae92634d93fd52ed7fb42935617bb3393f0d89a9d069210f42"]
+      },
+      "repo": "egnch/tiny-voca-ru",
+      "revision": "406538817cc365e55b6571c12b81ca74e4cb878c",
+      "folder": ""
+    }
+  ],
   "openvoice": [
     {
       "files": {
@@ -34,14 +138,15 @@
       "folder": ""
     }
   ],
-  "qwen": [
+  "qwen-compact": [
     {
+      "folder": "",
       "files": {
-        "config.json": [6058, "612cb591b44547319e5c68a78c0e93e4defb57882a4aa9ef5f06cc2f071ed036"],
+        "config.json": [5522, "ba59b8d2d47746e844f6a96e2232a969d8d89dcc34450fbad94d912bb9ee2e27"],
         "generation_config.json": [245, "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa"],
         "merges.txt": [1671839, "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"],
-        "model.safetensors": [1006772520, "4ab02a20be381700f6e73dbb5efdc424cadf9f1d0652cbffd662872ea41e296a"],
-        "model.safetensors.index.json": [71447, "f3b84ec5c1b38220008c3a300b8a73502f7d4ec67b232e0193d9376909fc4e3e"],
+        "model.safetensors": [1024490700, "07dcb37b323614af64624af687876edd5c9a8b442da2a7b549d62f9ba2770ec1"],
+        "model.safetensors.index.json": [77731, "86f65f69204f3fb9dc5ec22ed94da4865594c901b45d2508c60a5931d12787d4"],
         "preprocessor_config.json": [127, "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119"],
         "speech_tokenizer/config.json": [2336, "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167"],
         "speech_tokenizer/configuration.json": [76, "6bc26d64eb5024b4d1dab5a52371958b429256d6c9d59787f1f5294a54e0cebd"],
@@ -50,9 +155,8 @@
         "tokenizer_config.json": [7344, "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670"],
         "vocab.json": [2776833, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"]
       },
-      "repo": "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit",
-      "revision": "08c72cad5e2fd0f41730c8bd1f28149585e46361",
-      "folder": ""
+      "repo": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit",
+      "revision": "0d6bb6fe33f92d47a507e23b9148940e8366ab5b"
     }
   ],
   "qwen-ru": [

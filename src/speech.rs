@@ -1,15 +1,26 @@
 use crate::profiles::ProfileId;
+use crate::{model_download, native_speech, zonos};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fs2::FileExt;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use crate::settings::{
-    Intonation, KokoroRuVoice, QWEN_SUPPORTED, QwenVoice, SileroVersion, SileroVoice,
+    Intonation, KokoroRuVoice, OpenVoiceSource, QWEN_SUPPORTED, QwenSize,
+    RvcTuning, SileroVersion, SileroVoice, TinyVocaRuVoice, XVibeVoice, ZONOS_SUPPORTED,
 };
+
+impl QwenSize {
+    fn engine(self) -> &'static str {
+        match self {
+            Self::Ru17 => "qwen-ru",
+            Self::Base06 => "qwen-compact",
+        }
+    }
+}
 
 impl SileroVersion {
     fn marker(self) -> &'static str {
@@ -27,7 +38,12 @@ impl SileroVersion {
     }
 }
 
-const KOKORO_MODEL: &str = "models/kokoro-multi-lang-v1_0";
+const PIPER_MODEL: &str = "models/vits-piper-ru_RU-irina-medium";
+static GIGAAM_ASSETS: LazyLock<Value> = LazyLock::new(|| {
+    let manifest: Value = serde_json::from_str(include_str!("../speech/models.json"))
+        .expect("valid speech model manifest");
+    manifest["gigaam"].clone()
+});
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Voice {
@@ -38,26 +54,64 @@ pub enum Voice {
         speaker: SileroVoice,
         version: SileroVersion,
         intonation: Intonation,
+        tuning: Option<RvcTuning>,
+        maximum: bool,
+        smooth: bool,
+    },
+    OpenVoice {
+        profile: ProfileId,
+        source: OpenVoiceSource,
+        intonation: Intonation,
     },
     Kokoro,
+    Piper,
+    TinyVocaRu {
+        speaker: TinyVocaRuVoice,
+    },
+    XVibePocketTts {
+        speaker: XVibeVoice,
+    },
     KokoroRu {
         speaker: KokoroRuVoice,
     },
-    Qwen {
-        speaker: QwenVoice,
-    },
-    QwenRu(ProfileId),
+    QwenRu(ProfileId, QwenSize),
+    Zonos3Mini(ProfileId),
 }
 
 impl Voice {
-    pub const HOST: Self = Self::Silero {
-        speaker: SileroVoice::Host,
-        version: SileroVersion::V56,
+    #[cfg(test)]
+    pub const HOST: Self = Self::OpenVoice {
+        profile: ProfileId::Recording,
+        source: OpenVoiceSource::Aidar,
         intonation: Intonation::Neutral,
     };
 
+    pub fn is_silero(self) -> bool {
+        matches!(self, Self::Silero { .. } | Self::OpenVoice { .. })
+    }
+
+    pub fn output_rate(self) -> u32 {
+        match self {
+            Self::Silero {
+                speaker,
+                maximum: true,
+                ..
+            } if speaker.is_rvc() => 40_000,
+            Self::Silero { maximum: true, .. } => 48_000,
+            _ => 22_050,
+        }
+    }
+
     pub fn streams(self) -> bool {
-        matches!(self, Self::QwenRu(_) | Self::HOST)
+        // The live WAV player has a fixed 22.05 kHz clock. Native-rate Silero
+        // uses the same variable-rate streaming output as RVC in every mode.
+        matches!(
+            self,
+            Self::QwenRu(..)
+                | Self::OpenVoice { .. }
+                | Self::XVibePocketTts { .. }
+                | Self::Zonos3Mini(_)
+        ) || matches!(self, Self::Silero {speaker, maximum, ..} if maximum || speaker.is_rvc())
     }
 }
 
@@ -69,13 +123,16 @@ pub struct Progress {
 pub struct Speech {
     root: PathBuf,
     script: PathBuf,
-    recognition: Mutex<Option<Worker>>,
+    recognition: Mutex<Option<sherpa_onnx::OfflineRecognizer>>,
     synthesis: Mutex<Option<Worker>>,
     silero: Mutex<Option<Worker>>,
-    kokoro: Mutex<Option<Worker>>,
+    kokoro: Mutex<Option<sherpa_onnx::OfflineTts>>,
+    piper: Mutex<Option<Worker>>,
+    tiny_voca_ru: Mutex<Option<Worker>>,
+    xvibe: Mutex<Option<Worker>>,
     kokoro_ru: Mutex<Option<Worker>>,
-    qwen: Mutex<Option<Worker>>,
     qwen_ru: Mutex<Option<Worker>>,
+    zonos: Mutex<Option<zonos::Server>>,
 }
 
 impl Speech {
@@ -87,17 +144,22 @@ impl Speech {
             synthesis: Mutex::new(None),
             silero: Mutex::new(None),
             kokoro: Mutex::new(None),
+            piper: Mutex::new(None),
+            tiny_voca_ru: Mutex::new(None),
+            xvibe: Mutex::new(None),
             kokoro_ru: Mutex::new(None),
-            qwen: Mutex::new(None),
             qwen_ru: Mutex::new(None),
+            zonos: Mutex::new(None),
         }
     }
 
-    pub fn ready(&self) -> bool {
+    pub fn gigaam_ready(&self) -> bool {
+        Self::assets_ready(&self.root.join(native_speech::GIGAAM), &GIGAAM_ASSETS)
+    }
+
+    pub fn vosk_ready(&self) -> bool {
         self.root.join("ready-v2").is_file()
             && self.python("runtime").is_file()
-            && self.root.join("models/gigaam/model.int8.onnx").is_file()
-            && self.root.join("models/gigaam/tokens.txt").is_file()
             && self
                 .root
                 .join("models/vosk-model-tts-ru-0.9-multi/model.onnx")
@@ -119,10 +181,18 @@ impl Speech {
             && self.root.join(model).is_file()
     }
 
+    pub fn rvc_ready(&self) -> bool {
+        self.root.join("ready-rvc-v1").is_file()
+            && Self::assets_ready(
+                &self.root.join("models/rvc"),
+                &serde_json::from_str::<Value>(include_str!("../speech/models.json"))
+                    .expect("valid speech model manifest")["rvc"],
+            )
+    }
+
     pub fn openvoice_ready(&self) -> bool {
         self.silero_ready(SileroVersion::V56)
             && self.root.join("ready-openvoice-v1").is_file()
-            && self.profiles_dir().join("recording.wav").is_file()
             && Self::assets_ready(
                 &self.root.join("models/openvoice"),
                 &serde_json::from_str::<Value>(include_str!("../speech/models.json"))
@@ -130,35 +200,59 @@ impl Speech {
             )
     }
 
+    fn check_openvoice(&self, id: ProfileId) -> Result<(), String> {
+        let root = self.profiles_dir();
+        let reference = match id {
+            ProfileId::Recording => root.join("recording.wav"),
+            ProfileId::Custom(_) => root.join(id.key()).join("recording.wav"),
+            _ => return Err("Выберите голос из библиотеки.".into()),
+        };
+        if !reference.is_file() {
+            return Err("Не найден образец выбранного голоса.".into());
+        }
+        if !self.openvoice_ready() {
+            return Err("Сначала установите Silero 5.6 и OpenVoice в настройках звука.".into());
+        }
+        Ok(())
+    }
+
     pub fn kokoro_ready(&self) -> bool {
-        let model = self.root.join(KOKORO_MODEL);
-        self.root.join("ready-kokoro-v1").is_file()
-            && self.python("kokoro-runtime").is_file()
+        native_speech::kokoro_ready(&self.root.join(native_speech::KOKORO))
+    }
+
+    pub fn piper_ready(&self) -> bool {
+        let model = self.root.join(PIPER_MODEL);
+        self.root.join("ready-piper-v1").is_file()
+            && self.python("piper-runtime").is_file()
             && [
-                "model.onnx",
-                "voices.bin",
+                "ru_RU-irina-medium.onnx",
                 "tokens.txt",
-                "lexicon-us-en.txt",
-                "espeak-ng-data/en_dict",
+                "espeak-ng-data/ru_dict",
                 "espeak-ng-data/phontab",
                 "espeak-ng-data/phondata",
                 "espeak-ng-data/phonindex",
+                "espeak-ng-data/lang/zle/ru",
             ]
             .iter()
             .all(|file| model.join(file).is_file())
     }
 
-    fn model_ready(&self, name: &str) -> bool {
+    fn model_ready(&self, name: &str, version: u8) -> bool {
         let model = self.root.join("models").join(name);
-        if !self.root.join(format!("ready-{name}-v1")).is_file()
-            || !self.python(&format!("{name}-runtime")).is_file()
+        let runtime = if name == "qwen-compact" {
+            "qwen-ru"
+        } else {
+            name
+        };
+        if !self.root.join(format!("ready-{name}-v{version}")).is_file()
+            || !self.python(&format!("{runtime}-runtime")).is_file()
         {
             return false;
         }
         let manifest: Value = serde_json::from_str(include_str!("../speech/models.json"))
             .expect("valid speech model manifest");
         Self::assets_ready(&model, &manifest[name])
-            && (!matches!(name, "kokoro-ru" | "qwen-ru")
+            && (!matches!(name, "kokoro-ru" | "qwen-ru" | "xvibe-pocket-tts")
                 || Self::assets_ready(&self.root.join("models/kokoro-ru"), &manifest["ruaccent"]))
     }
 
@@ -179,19 +273,122 @@ impl Speech {
     }
 
     pub fn kokoro_ru_ready(&self) -> bool {
-        self.model_ready("kokoro-ru")
+        self.model_ready("kokoro-ru", 1)
     }
 
-    pub fn qwen_ready(&self) -> bool {
-        QWEN_SUPPORTED && self.model_ready("qwen")
+    pub fn tiny_voca_ru_ready(&self) -> bool {
+        self.model_ready("tiny-voca-ru", 1)
+    }
+
+    pub fn setup_tiny_voca_ru(&self, progress: impl Fn(Progress)) -> Result<(), String> {
+        self.install(
+            progress,
+            || self.tiny_voca_ru_ready(),
+            "tiny-voca-ru-runtime",
+            "requirements-tiny-voca-ru.txt",
+            "prepare-tiny-voca-ru",
+            "ready-tiny-voca-ru-v1",
+        )
+    }
+
+    pub fn xvibe_ready(&self) -> bool {
+        self.model_ready("xvibe-pocket-tts", 1)
+    }
+
+    pub fn setup_xvibe(&self, progress: impl Fn(Progress)) -> Result<(), String> {
+        self.install(
+            progress,
+            || self.xvibe_ready(),
+            "xvibe-pocket-tts-runtime",
+            "requirements-xvibe-pocket-tts.txt",
+            "prepare-xvibe-pocket-tts",
+            "ready-xvibe-pocket-tts-v1",
+        )
     }
 
     pub fn profiles_dir(&self) -> PathBuf {
         self.root.join("profiles")
     }
 
-    pub fn qwen_ru_ready(&self) -> bool {
-        QWEN_SUPPORTED && self.model_ready("qwen-ru")
+    pub fn zonos_ready(&self) -> bool {
+        ZONOS_SUPPORTED
+            && zonos::binary(&self.script).is_file()
+            && self.root.join("ready-zonos3-mini-v1").is_file()
+            && Self::assets_ready(&self.root.join("models/zonos3-mini"), &Self::zonos_assets())
+    }
+
+    fn zonos_assets() -> Value {
+        let manifest: Value = serde_json::from_str(include_str!("../speech/models.json"))
+            .expect("valid speech model manifest");
+        manifest["zonos3-mini"].clone()
+    }
+
+    pub fn setup_zonos(&self, progress: impl Fn(Progress)) -> Result<(), String> {
+        if !ZONOS_SUPPORTED {
+            return Err("Для ZONOS3-Mini нужен Mac с Apple Silicon.".into());
+        }
+        if self.zonos_ready() {
+            return Ok(());
+        }
+        let executable = zonos::binary(&self.script);
+        if !executable.is_file() {
+            return Err("Не найден нативный движок ZONOS3-Mini. Переустановите «Эфир».".into());
+        }
+        let _lock = self.setup_lock()?;
+        if self.zonos_ready() {
+            return Ok(());
+        }
+        let model = self.root.join("models/zonos3-mini");
+        model_download::hugging_face(&model, &Self::zonos_assets(), |percent| {
+            progress(Progress { stage: "zonos3-mini".into(), percent: Some(percent) });
+        })
+        .map_err(|error| format!("ZONOS3-Mini: {error}"))?;
+        progress(Progress { stage: "zonos3-mini_check".into(), percent: None });
+        let mut server = zonos::Server::spawn(&executable, &model)?;
+        server.warm(&self.zonos_reference(ProfileId::Eugene))?;
+        std::fs::write(self.root.join("ready-zonos3-mini-v1"), b"").map_err(speech_error)?;
+        *self.zonos.lock().map_err(speech_error)? = Some(server);
+        progress(Progress { stage: "ready".into(), percent: None });
+        Ok(())
+    }
+
+    fn zonos_reference(&self, profile: ProfileId) -> PathBuf {
+        match profile {
+            ProfileId::Recording => self.profiles_dir().join("recording.wav"),
+            ProfileId::Custom(_) => self.profiles_dir().join(profile.key()).join("recording.wav"),
+            _ => self.script.with_file_name("presets").join(format!("{}.wav", profile.key())),
+        }
+    }
+
+    fn zonos_request<T>(
+        &self,
+        profile: ProfileId,
+        request: impl FnOnce(&mut zonos::Server, &Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.zonos_ready() {
+            return Err("Сначала установите ZONOS3-Mini в настройках звука.".into());
+        }
+        let reference = self.zonos_reference(profile);
+        if !reference.is_file() {
+            return Err("Не найден образец выбранного голоса.".into());
+        }
+        self.release_other_voices(Voice::Zonos3Mini(profile));
+        let mut worker = self.zonos.lock().map_err(speech_error)?;
+        if worker.as_mut().is_some_and(|active| !active.running()) {
+            worker.take();
+        }
+        let server = match worker.as_mut() {
+            Some(server) => server,
+            None => worker.insert(zonos::Server::spawn(
+                &zonos::binary(&self.script),
+                &self.root.join("models/zonos3-mini"),
+            )?),
+        };
+        request(server, &reference)
+    }
+
+    pub fn qwen_ru_ready(&self, size: QwenSize) -> bool {
+        QWEN_SUPPORTED && self.model_ready(size.engine(), 1)
     }
 
     pub fn setup_qwen_ru(&self, progress: impl Fn(Progress)) -> Result<(), String> {
@@ -200,11 +397,25 @@ impl Speech {
         }
         self.install(
             progress,
-            || self.qwen_ru_ready(),
+            || self.qwen_ru_ready(QwenSize::Ru17),
             "qwen-ru-runtime",
             "requirements-qwen-ru.txt",
             "prepare-qwen-ru",
             "ready-qwen-ru-v1",
+        )
+    }
+
+    pub fn setup_qwen_compact(&self, progress: impl Fn(Progress)) -> Result<(), String> {
+        if !QWEN_SUPPORTED {
+            return Err("Для Qwen RU нужен Mac с Apple Silicon.".into());
+        }
+        self.install(
+            progress,
+            || self.qwen_ru_ready(QwenSize::Base06),
+            "qwen-ru-runtime",
+            "requirements-qwen-ru.txt",
+            "prepare-qwen-compact",
+            "ready-qwen-compact-v1",
         )
     }
 
@@ -219,27 +430,31 @@ impl Speech {
         )
     }
 
-    pub fn setup_qwen(&self, progress: impl Fn(Progress)) -> Result<(), String> {
-        if !QWEN_SUPPORTED {
-            return Err("Для Qwen3-TTS нужен Mac с Apple Silicon.".into());
+    pub fn setup_gigaam(&self, progress: impl Fn(Progress)) -> Result<(), String> {
+        let _lock = self.setup_lock()?;
+        if self.gigaam_ready() {
+            return Ok(());
         }
-        self.install(
-            progress,
-            || self.qwen_ready(),
-            "qwen-runtime",
-            "requirements-qwen.txt",
-            "prepare-qwen",
-            "ready-qwen-v1",
-        )
+        model_download::hugging_face(
+            &self.root.join(native_speech::GIGAAM),
+            &GIGAAM_ASSETS,
+            |percent| {
+                progress(Progress { stage: "gigaam".into(), percent: Some(percent) });
+            },
+        )?;
+        progress(Progress { stage: "gigaam_check".into(), percent: None });
+        self.warm_recognition()?;
+        progress(Progress { stage: "ready".into(), percent: None });
+        Ok(())
     }
 
-    pub fn setup(&self, progress: impl Fn(Progress)) -> Result<(), String> {
+    pub fn setup_vosk(&self, progress: impl Fn(Progress)) -> Result<(), String> {
         self.install(
             progress,
-            || self.ready(),
+            || self.vosk_ready(),
             "runtime",
             "requirements.txt",
-            "prepare",
+            "prepare-vosk",
             "ready-v2",
         )
     }
@@ -262,10 +477,23 @@ impl Speech {
         )
     }
 
+    pub fn setup_rvc(
+        &self,
+        version: SileroVersion,
+        progress: impl Fn(Progress),
+    ) -> Result<(), String> {
+        self.setup_silero(version, &progress)?;
+        self.install(
+            progress,
+            || self.rvc_ready(),
+            "silero-runtime",
+            "requirements-openvoice.txt",
+            &format!("prepare-rvc-{}", version.engine()),
+            "ready-rvc-v1",
+        )
+    }
+
     pub fn setup_openvoice(&self, progress: impl Fn(Progress)) -> Result<(), String> {
-        if !self.profiles_dir().join("recording.wav").is_file() {
-            return Err("Не найден образец голоса «Ведущий».".into());
-        }
         self.setup_silero(SileroVersion::V56, &progress)?;
         self.install(
             progress,
@@ -278,14 +506,41 @@ impl Speech {
     }
 
     pub fn setup_kokoro(&self, progress: impl Fn(Progress)) -> Result<(), String> {
+        let _lock = self.setup_lock()?;
+        if self.kokoro_ready() {
+            return Ok(());
+        }
+        let mut kokoro = self.kokoro.lock().map_err(speech_error)?;
+        *kokoro = Some(native_speech::download_kokoro(
+            &self.root.join(native_speech::KOKORO),
+            |stage, percent| progress(Progress { stage: stage.into(), percent }),
+        )?);
+        progress(Progress { stage: "ready".into(), percent: None });
+        Ok(())
+    }
+
+    pub fn setup_piper(&self, progress: impl Fn(Progress)) -> Result<(), String> {
         self.install(
             progress,
-            || self.kokoro_ready(),
-            "kokoro-runtime",
-            "requirements-kokoro.txt",
-            "prepare-kokoro",
-            "ready-kokoro-v1",
+            || self.piper_ready(),
+            "piper-runtime",
+            "requirements-piper.txt",
+            "prepare-piper",
+            "ready-piper-v1",
         )
+    }
+
+    fn setup_lock(&self) -> Result<std::fs::File, String> {
+        std::fs::create_dir_all(&self.root).map_err(speech_error)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join("setup.lock"))
+            .map_err(speech_error)?;
+        lock.try_lock_exclusive()
+            .map_err(|_| "Установка голосовых моделей уже запущена в другом окне.".to_owned())?;
+        Ok(lock)
     }
 
     fn install(
@@ -306,15 +561,7 @@ impl Speech {
                 percent,
             });
         };
-        std::fs::create_dir_all(&self.root).map_err(speech_error)?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.root.join("setup.lock"))
-            .map_err(speech_error)?;
-        lock.try_lock_exclusive()
-            .map_err(|_| "Установка голосовых моделей уже запущена в другом окне.".to_owned())?;
+        let _lock = self.setup_lock()?;
         if ready() {
             return Ok(());
         }
@@ -395,33 +642,70 @@ impl Speech {
         if bytes.len() < 3244 || bytes.len() > 970_000 || !bytes.starts_with(b"RIFF") {
             return Err("Запись должна содержать от 0,1 до 30 секунд звука.".into());
         }
-        let mut file = tempfile::NamedTempFile::new().map_err(speech_error)?;
-        file.write_all(&bytes).map_err(speech_error)?;
-        let path = file.into_temp_path();
-        self.base_request(
-            &self.recognition,
-            json!({"operation":"transcribe", "path":&*path}),
-        )
+        let samples = native_speech::wav_samples(&bytes)?;
+        let mut recognition = self.recognition.lock().map_err(speech_error)?;
+        if let Some(model) = recognition.as_ref() {
+            return native_speech::recognize(model, &samples);
+        }
+        let model = self.load_recognizer()?;
+        let text = native_speech::recognize(&model, &samples)?;
+        *recognition = Some(model);
+        Ok(text)
     }
 
     pub fn warm_recognition(&self) -> Result<(), String> {
-        self.base_request(&self.recognition, json!({"operation":"warm_recognition"}))
-            .map(drop)
+        let mut recognition = self.recognition.lock().map_err(speech_error)?;
+        if recognition.is_none() {
+            let model = self.load_recognizer()?;
+            native_speech::recognize(&model, &vec![0.0; crate::microphone::WAV_RATE as usize])?;
+            *recognition = Some(model);
+        }
+        Ok(())
+    }
+
+    fn load_recognizer(&self) -> Result<sherpa_onnx::OfflineRecognizer, String> {
+        if !self.gigaam_ready() {
+            return Err("Сначала установите GigaAM в настройках звука.".into());
+        }
+        native_speech::load_gigaam(&self.root.join(native_speech::GIGAAM))
+    }
+
+    fn kokoro_audio(&self, text: Option<&str>) -> Result<Vec<u8>, String> {
+        let mut kokoro = self.kokoro.lock().map_err(speech_error)?;
+        if let Some(tts) = kokoro.as_ref() {
+            return text.map_or_else(|| Ok(Vec::new()), |text| native_speech::kokoro_audio(tts, text));
+        }
+        if !self.kokoro_ready() {
+            return Err("Сначала установите Kokoro в настройках звука.".into());
+        }
+        let tts = native_speech::load_kokoro(&self.root.join(native_speech::KOKORO))?;
+        let audio = native_speech::kokoro_audio(&tts, text.unwrap_or("Hello!"))?;
+        *kokoro = Some(tts);
+        Ok(audio)
     }
 
     pub fn warm_voice(&self, voice: Voice) -> Result<(), String> {
+        if let Voice::Zonos3Mini(profile) = voice {
+            return self.zonos_request(profile, zonos::Server::warm);
+        }
+        if voice == Voice::Kokoro {
+            return self.kokoro_audio(None).map(drop);
+        }
         self.voice_request(voice, json!({"operation":"warm_voice"}))
             .map(drop)
     }
 
-    pub fn prepare_turn(&self, profile: ProfileId) {
+    pub fn prepare_turn(&self, profile: ProfileId, size: QwenSize) {
         // Only refresh a running, idle model. A cold start is already
         // handled when entering live mode. Never queue behind a real reply.
         let Ok(mut slot) = self.qwen_ru.try_lock() else {
             return;
         };
         let Some(worker) = slot.as_mut() else { return };
-        let payload = json!({"operation":"warm_voice", "engine":"qwen-ru",
+        if worker.compact != (size == QwenSize::Base06) {
+            return;
+        }
+        let payload = json!({"operation":"warm_voice", "engine":size.engine(),
                              "speaker":profile.key(), "live":true});
         if worker.exchange(&payload, None).is_err() {
             *slot = None;
@@ -432,6 +716,19 @@ impl Speech {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > 4000 {
             return Err("Проверьте текст для озвучивания.".into());
+        }
+        if voice == Voice::Kokoro {
+            return self.kokoro_audio(Some(text));
+        }
+        if let Voice::Zonos3Mini(profile) = voice {
+            let mut samples = Vec::new();
+            self.zonos_request(profile, |server, reference| {
+                server.stream(text, reference, |pcm| {
+                    samples.extend(pcm.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
+                    true
+                })
+            })?;
+            return Ok(crate::microphone::pcm_wave_at(&samples, zonos::PCM_RATE));
         }
         let encoded = self.voice_request(
             voice,
@@ -444,44 +741,116 @@ impl Speech {
         &self,
         voice: Voice,
         text: &str,
+        opening: bool,
         mut send: impl FnMut(Vec<u8>) -> bool,
     ) -> Result<(), String> {
-        if text.trim().is_empty() || text.chars().count() > 4000 {
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > 4000 {
             return Err("Проверьте текст для озвучивания.".into());
         }
-        let (worker, runtime, speaker) = match voice {
-            Voice::HOST if self.openvoice_ready() => {
-                (&self.silero, "silero-runtime", "host".to_owned())
+        if let Voice::Zonos3Mini(profile) = voice {
+            return self.zonos_request(profile, |server, reference| server.stream(text, reference, send));
+        }
+        if let Voice::OpenVoice {
+            profile,
+            source,
+            intonation,
+        } = voice
+        {
+            self.check_openvoice(profile)?;
+            self.release_other_voices(voice);
+            return self
+                .exchange(
+                    &self.silero,
+                    &self.python("silero-runtime"),
+                    json!({"operation":"stream_silero", "engine":"openvoice",
+                           "text":text, "speaker":profile.key(), "source":source,
+                           "intonation":intonation}),
+                    Some(&mut send),
+                )
+                .map(drop);
+        }
+        if let Voice::Silero {
+            speaker,
+            version,
+            intonation,
+            tuning,
+            maximum,
+            smooth,
+        } = voice
+            && (speaker.is_rvc() || maximum)
+        {
+            if !self.silero_ready(version) {
+                return Err("Сначала установите Silero в настройках звука.".into());
             }
-            Voice::HOST => return Err("Проверьте установку OpenVoice и запись «Ведущего».".into()),
-            Voice::QwenRu(profile) if self.qwen_ru_ready() => {
-                (&self.qwen_ru, "qwen-ru-runtime", profile.key())
+            if speaker.is_rvc() && !self.rvc_ready() {
+                return Err("Сначала установите Silero и RVC в настройках звука.".into());
+            }
+            self.release_other_voices(voice);
+            return self
+                .exchange(
+                    &self.silero,
+                    &self.python("silero-runtime"),
+                    json!({"operation":"stream_silero", "text":text, "speaker":speaker,
+                       "opening":opening,"outputRate":voice.output_rate(),"smooth":smooth,
+                       "engine":version.engine(), "intonation":intonation, "tuning":tuning}),
+                    Some(&mut send),
+                )
+                .map(drop);
+        }
+        let (worker, runtime, operation, speaker) = match voice {
+            Voice::QwenRu(profile, size) if self.qwen_ru_ready(size) => (
+                &self.qwen_ru,
+                "qwen-ru-runtime",
+                "stream_recording",
+                json!(profile.key()),
+            ),
+            Voice::XVibePocketTts { speaker } if self.xvibe_ready() => (
+                &self.xvibe,
+                "xvibe-pocket-tts-runtime",
+                "stream_xvibe",
+                json!(speaker.key()),
+            ),
+            Voice::XVibePocketTts { .. } => {
+                return Err("Сначала установите xVibePocketTTS в настройках звука.".into());
             }
             _ => return Err("Проверьте установку Qwen RU и образец голоса.".into()),
         };
         self.release_other_voices(voice);
-        self.exchange(
-            worker,
-            &self.python(runtime),
-            json!({"operation":"stream_recording", "text":text, "speaker":speaker}),
-            Some(&mut send),
-        )
-        .map(drop)
+        let mut payload = json!({"operation":operation, "text":text, "speaker":speaker});
+        if let Voice::QwenRu(_, size) = voice {
+            payload["engine"] = json!(size.engine());
+        }
+        self.exchange(worker, &self.python(runtime), payload, Some(&mut send))
+            .map(drop)
     }
 
     fn release_other_voices(&self, voice: Voice) {
-        // Avoid keeping the 1.7B model and RUAccent resident alongside other
-        // Russian voices. English Kokoro can still play between Russian clips.
-        if matches!(voice, Voice::QwenRu(_)) {
-            for idle in [&self.kokoro_ru, &self.qwen, &self.silero, &self.synthesis] {
+        // Keep enough memory for the active Russian model. English Kokoro can
+        // still play between Russian clips.
+        if matches!(voice, Voice::QwenRu(..) | Voice::Zonos3Mini(_)) {
+            for idle in [
+                &self.piper,
+                &self.tiny_voca_ru,
+                &self.xvibe,
+                &self.kokoro_ru,
+                &self.silero,
+                &self.synthesis,
+            ] {
                 if let Ok(mut worker) = idle.try_lock() {
                     worker.take();
                 }
             }
-        } else if voice != Voice::Kokoro {
-            if let Ok(mut worker) = self.qwen_ru.try_lock() {
-                worker.take();
-            }
+        }
+        if !matches!(voice, Voice::Kokoro | Voice::QwenRu(..))
+            && let Ok(mut worker) = self.qwen_ru.try_lock()
+        {
+            worker.take();
+        }
+        if !matches!(voice, Voice::Kokoro | Voice::Zonos3Mini(_))
+            && let Ok(mut worker) = self.zonos.try_lock()
+        {
+            worker.take();
         }
     }
 
@@ -493,21 +862,42 @@ impl Speech {
                     return Err("Проверьте выбранный голос Vosk TTS.".into());
                 }
                 payload["speaker"] = json!(speaker);
-                self.base_request(&self.synthesis, payload)
+                if !self.vosk_ready() {
+                    return Err("Сначала установите Vosk TTS в настройках звука.".into());
+                }
+                self.request(&self.synthesis, &self.python("runtime"), payload)
             }
-            Voice::HOST if !self.openvoice_ready() => {
-                return Err("Проверьте установку OpenVoice и запись «Ведущего».".into());
+            Voice::OpenVoice {
+                profile,
+                source,
+                intonation,
+            } => {
+                self.check_openvoice(profile)?;
+                payload["engine"] = json!("openvoice");
+                payload["speaker"] = json!(profile.key());
+                payload["source"] = json!(source);
+                payload["intonation"] = json!(intonation);
+                self.request(&self.silero, &self.python("silero-runtime"), payload)
             }
             Voice::Silero {
                 speaker,
                 version,
                 intonation,
+                tuning,
+                smooth,
+                ..
             } => {
                 if !self.silero_ready(version) {
                     return Err("Сначала установите Silero в настройках звука.".into());
                 }
+                if speaker.is_rvc() && !self.rvc_ready() {
+                    return Err("Сначала установите голоса RVC в настройках звука.".into());
+                }
                 payload["engine"] = json!(version.engine());
                 payload["intonation"] = json!(intonation);
+                payload["smooth"] = json!(smooth);
+                payload["tuning"] = json!(tuning);
+                payload["outputRate"] = json!(voice.output_rate());
                 payload["speaker"] = json!(speaker);
                 self.request(&self.silero, &self.python("silero-runtime"), payload)
             }
@@ -519,28 +909,46 @@ impl Speech {
                 payload["speaker"] = json!(speaker);
                 self.request(&self.kokoro_ru, &self.python("kokoro-ru-runtime"), payload)
             }
-            Voice::QwenRu(profile) => {
-                if !self.qwen_ru_ready() {
+            Voice::QwenRu(profile, size) => {
+                if !self.qwen_ru_ready(size) {
                     return Err("Проверьте установку Qwen RU и образец голоса.".into());
                 }
-                payload["engine"] = json!("qwen-ru");
+                payload["engine"] = json!(size.engine());
                 payload["speaker"] = json!(profile.key());
                 self.request(&self.qwen_ru, &self.python("qwen-ru-runtime"), payload)
             }
-            Voice::Qwen { speaker } => {
-                if !self.qwen_ready() {
-                    return Err("Сначала установите Qwen3-TTS в настройках звука.".into());
+            Voice::Zonos3Mini(_) => unreachable!("ZONOS uses the native transport"),
+            Voice::Kokoro => unreachable!("Kokoro uses native inference"),
+            Voice::Piper => {
+                if !self.piper_ready() {
+                    return Err("Сначала установите Piper TTS в настройках звука.".into());
                 }
-                payload["engine"] = json!("qwen");
-                payload["speaker"] = json!(speaker);
-                self.request(&self.qwen, &self.python("qwen-runtime"), payload)
+                payload["engine"] = json!("piper");
+                self.request(&self.piper, &self.python("piper-runtime"), payload)
             }
-            Voice::Kokoro => {
-                if !self.kokoro_ready() {
-                    return Err("Сначала установите Kokoro в настройках звука.".into());
+            Voice::TinyVocaRu { speaker } => {
+                if !self.tiny_voca_ru_ready() {
+                    return Err("Сначала установите tiny-voca-ru в настройках звука.".into());
                 }
-                payload["engine"] = json!("kokoro");
-                self.request(&self.kokoro, &self.python("kokoro-runtime"), payload)
+                payload["engine"] = json!("tiny-voca-ru");
+                payload["speaker"] = json!(speaker);
+                self.request(
+                    &self.tiny_voca_ru,
+                    &self.python("tiny-voca-ru-runtime"),
+                    payload,
+                )
+            }
+            Voice::XVibePocketTts { speaker } => {
+                if !self.xvibe_ready() {
+                    return Err("Сначала установите xVibePocketTTS в настройках звука.".into());
+                }
+                payload["engine"] = json!("xvibe-pocket-tts");
+                payload["speaker"] = json!(speaker.key());
+                self.request(
+                    &self.xvibe,
+                    &self.python("xvibe-pocket-tts-runtime"),
+                    payload,
+                )
             }
         }
     }
@@ -552,17 +960,6 @@ impl Speech {
             "bin/python"
         };
         self.root.join(runtime).join(executable)
-    }
-
-    fn base_request(
-        &self,
-        worker: &Mutex<Option<Worker>>,
-        payload: Value,
-    ) -> Result<String, String> {
-        if !self.ready() {
-            return Err("Сначала установите голосовые модели в настройках.".into());
-        }
-        self.request(worker, &self.python("runtime"), payload)
     }
 
     fn request(
@@ -582,16 +979,30 @@ impl Speech {
         send: Option<&mut dyn FnMut(Vec<u8>) -> bool>,
     ) -> Result<String, String> {
         let mut worker = worker.lock().map_err(speech_error)?;
+        // Release all model and allocator state before switching Qwen sizes.
+        // Selection and exchange share the lock, so a warmup cannot race a reply.
+        let compact = payload["engine"] == QwenSize::Base06.engine();
+        if worker
+            .as_ref()
+            .is_some_and(|active| active.compact != compact)
+        {
+            worker.take();
+        }
         let process = match worker.as_mut() {
             Some(process) => process,
             None => worker.insert(Worker::spawn(
                 python,
                 &self.script,
                 &self.root.join("models"),
+                compact,
             )?),
         };
         match process.exchange(&payload, send) {
-            Ok(response) => response,
+            Ok(WorkerReply::Complete(response)) => response,
+            Ok(WorkerReply::Cancelled) => {
+                *worker = None;
+                Ok(String::new())
+            }
             Err(error) => {
                 *worker = None;
                 Err(speech_error(error))
@@ -601,12 +1012,18 @@ impl Speech {
 }
 
 struct Worker {
+    compact: bool,
     child: Child,
     output: BufReader<ChildStdout>,
 }
 
+enum WorkerReply {
+    Complete(Result<String, String>),
+    Cancelled,
+}
+
 impl Worker {
-    fn spawn(python: &Path, script: &Path, models: &Path) -> Result<Self, String> {
+    fn spawn(python: &Path, script: &Path, models: &Path, compact: bool) -> Result<Self, String> {
         let mut child = worker_command(python, models)
             .arg(script)
             .arg("serve")
@@ -616,14 +1033,18 @@ impl Worker {
             .spawn()
             .map_err(speech_error)?;
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Ok(Self { child, output })
+        Ok(Self {
+            child,
+            output,
+            compact,
+        })
     }
 
     fn exchange(
         &mut self,
         payload: &Value,
         mut send: Option<&mut dyn FnMut(Vec<u8>) -> bool>,
-    ) -> Result<Result<String, String>, std::io::Error> {
+    ) -> Result<WorkerReply, std::io::Error> {
         let input = self.child.stdin.as_mut().expect("piped stdin");
         writeln!(input, "{payload}")?;
         input.flush()?;
@@ -644,17 +1065,26 @@ impl Worker {
                 if pcm.is_empty() || pcm.len() % 2 != 0 {
                     return Err(std::io::Error::other("Повреждённый блок звука."));
                 }
-                writeln!(input, "{}", if callback(pcm) { "continue" } else { "stop" })?;
+                let keep_playing = callback(pcm);
+                if !keep_playing && payload["operation"] == "stream_xvibe" {
+                    // Pocket TTS 3.0.2 keeps decoding on background threads
+                    // after the iterator closes. Recycle this worker on stop.
+                    let _ = self.child.kill();
+                    return Ok(WorkerReply::Cancelled);
+                }
+                writeln!(input, "{}", if keep_playing { "continue" } else { "stop" })?;
                 input.flush()?;
                 continue;
             }
             if let Some(error) = response["error"].as_str() {
-                return Ok(Err(speech_error(error)));
+                return Ok(WorkerReply::Complete(Err(speech_error(error))));
             }
-            return Ok(response["result"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| "Голосовой движок вернул неизвестный ответ.".into()));
+            return Ok(WorkerReply::Complete(
+                response["result"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Голосовой движок вернул неизвестный ответ.".into()),
+            ));
         }
     }
 }
@@ -696,8 +1126,14 @@ fn uv_path() -> PathBuf {
 
 fn worker_command(python: &Path, models: &Path) -> Command {
     let mut command = child_command(python);
-    let runtime = models.with_file_name("qwen-ru-runtime");
-    if python.starts_with(&runtime) {
+    let cached_runtime = [
+        "qwen-ru-runtime",
+        "xvibe-pocket-tts-runtime",
+    ]
+    .map(|name| models.with_file_name(name))
+    .into_iter()
+    .find(|runtime| python.starts_with(runtime));
+    if let Some(runtime) = cached_runtime {
         // Cache imported modules outside the signed application bundle.
         // Installation primes this directory for subsequent launches.
         command.env("PYTHONPYCACHEPREFIX", runtime.join("bytecode"));
@@ -755,6 +1191,280 @@ fn run_uv(command: &mut Command) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "uses installed GigaAM and Kokoro, and ZONOS on Apple Silicon, under EFIR_TEST_SPEECH_ROOT"]
+    #[cfg(unix)]
+    fn native_speech_works_without_python() {
+        let installed = PathBuf::from(std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap());
+        let isolated = tempfile::tempdir().unwrap();
+        let root = isolated.path();
+        std::fs::create_dir(root.join("models")).unwrap();
+        for model in [native_speech::GIGAAM, native_speech::KOKORO] {
+            std::os::unix::fs::symlink(installed.join(model), root.join(model)).unwrap();
+        }
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py");
+        let speech = Speech::new(root.to_owned(), script);
+        assert!(speech.gigaam_ready() && speech.kokoro_ready());
+        assert!(!speech.vosk_ready());
+        speech.warm_recognition().unwrap();
+        assert_eq!(
+            speech
+                .transcribe(crate::microphone::pcm_wave(&[0; 16_000]))
+                .unwrap(),
+            "",
+        );
+        speech.warm_voice(Voice::Kokoro).unwrap();
+        let audio = speech
+            .synthesize("Hello! We ran 2 tests of eSpeak.", Voice::Kokoro, true)
+            .unwrap();
+        let mut samples = hound::WavReader::new(std::io::Cursor::new(audio)).unwrap();
+        assert_eq!(samples.spec().sample_rate, 22_050);
+        assert!(samples.len() > 22_050);
+        assert!(samples.samples::<i16>().any(|sample| sample.unwrap().unsigned_abs() > 100));
+        if ZONOS_SUPPORTED {
+            let model = "models/zonos3-mini";
+            std::os::unix::fs::symlink(installed.join(model), root.join(model)).unwrap();
+            std::fs::write(root.join("ready-zonos3-mini-v1"), b"").unwrap();
+            let voice = Voice::Zonos3Mini(ProfileId::Eugene);
+            speech.warm_voice(voice).unwrap();
+            let audio = speech
+                .synthesize("Привет! Всё нормально, на связи. А у тебя как?", voice, true)
+                .unwrap();
+            assert!(audio.len() > 44_100 && audio[44..].iter().any(|&byte| byte != 0));
+        }
+    }
+
+    #[test]
+    #[ignore = "downloads the native GigaAM and Kokoro models into a temporary directory"]
+    fn install_native_speech_without_python() {
+        let root = tempfile::tempdir().unwrap();
+        let speech = Speech::new(root.path().to_owned(), root.path().join("missing-engine.py"));
+        let progress = |report: Progress| {
+            if report.percent.is_none_or(|value| value % 10 == 0) {
+                eprintln!("{} {:?}", report.stage, report.percent);
+            }
+        };
+        speech.setup_gigaam(progress).unwrap();
+        speech.setup_kokoro(progress).unwrap();
+        assert!(speech.gigaam_ready() && speech.kokoro_ready());
+        assert!(!speech.vosk_ready());
+        let audio = speech.synthesize("Everything is fine.", Voice::Kokoro, true).unwrap();
+        assert!(audio.len() > 44_100);
+    }
+
+    #[test]
+    #[ignore = "installs and streams xVibePocketTTS under EFIR_TEST_SPEECH_ROOT"]
+    fn install_and_stream_xvibe() {
+        let root = PathBuf::from(std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap());
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py");
+        let speech = Speech::new(root, script);
+        speech
+            .setup_xvibe(|event| eprintln!("{} {:?}", event.stage, event.percent))
+            .unwrap();
+        assert!(speech.xvibe_ready());
+        let voice = Voice::XVibePocketTts {
+            speaker: XVibeVoice::MaleDeep,
+        };
+        speech.warm_voice(voice).unwrap();
+        let text = "Скажи, пожалуйста, встретимся в 7 утра у ворот старого замка?";
+        let mut blocks = 0;
+        speech
+            .stream_voice(voice, text, true, |_| {
+                blocks += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(blocks, 1);
+        assert!(speech.xvibe.lock().unwrap().is_none());
+        let mut samples = 0;
+        speech
+            .stream_voice(voice, text, true, |block| {
+                blocks += 1;
+                samples += block.len() / 2;
+                true
+            })
+            .unwrap();
+        assert!(blocks > 2);
+        assert!(samples > 22_050);
+
+        let recording = Voice::XVibePocketTts {
+            speaker: XVibeVoice::Profile(ProfileId::Xenia),
+        };
+        speech.warm_voice(recording).unwrap();
+        let mut samples = 0;
+        speech
+            .stream_voice(recording, text, true, |block| {
+                samples += block.len() / 2;
+                true
+            })
+            .unwrap();
+        assert!(samples > 22_050);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "installs and runs ZONOS3-Mini under EFIR_TEST_SPEECH_ROOT"]
+    fn install_and_synthesize_zonos3_mini() {
+        let root = PathBuf::from(std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap());
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py");
+        let installed = Speech::new(root.clone(), script.clone());
+        installed.setup_zonos(|_| {}).unwrap();
+
+        let isolated = tempfile::tempdir().unwrap();
+        let gguf = isolated.path().join("models/zonos3-mini/gguf");
+        std::fs::create_dir_all(&gguf).unwrap();
+        for file in ["backbone-ptq.gguf", "zac-keep2.gguf", "spk-encoder.gguf"] {
+            if file == "spk-encoder.gguf" && std::env::var_os("EFIR_TEST_ZONOS_DOWNLOAD").is_some() {
+                continue;
+            }
+            std::os::unix::fs::symlink(root.join("models/zonos3-mini/gguf").join(file), gguf.join(file))
+                .unwrap();
+        }
+        let custom = ProfileId::Custom(uuid::Uuid::new_v4());
+        let profile = isolated.path().join("profiles").join(custom.key());
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::copy(
+            script.with_file_name("presets").join("xenia.wav"),
+            profile.join("recording.wav"),
+        )
+        .unwrap();
+        let speech = Speech::new(isolated.path().to_owned(), script);
+        speech
+            .setup_zonos(|event| eprintln!("{} {:?}", event.stage, event.percent))
+            .unwrap();
+        assert!(speech.zonos_ready());
+        assert!(!isolated.path().join("zonos3-mini-runtime").exists());
+        for profile in [ProfileId::Eugene, custom] {
+            let voice = Voice::Zonos3Mini(profile);
+            assert!(voice.streams());
+            speech.warm_voice(voice).unwrap();
+            let text = "Слушай, хорошо. Встретимся 12 мая в 19:30?";
+            let mut blocks = 0;
+            speech
+                .stream_voice(voice, text, true, |_| {
+                    blocks += 1;
+                    false
+                })
+                .unwrap();
+            assert_eq!(blocks, 1);
+            assert!(speech.zonos.lock().unwrap().is_some());
+            let mut samples = 0;
+            speech
+                .stream_voice(voice, text, true, |pcm| {
+                    blocks += 1;
+                    samples += pcm.len() / 2;
+                    true
+                })
+                .unwrap();
+            assert!(blocks > 2);
+            assert!(samples > 22_050);
+            let audio = speech
+                .synthesize("Встретимся 12 мая в 19:30?", voice, true)
+                .unwrap();
+            assert_eq!(&audio[..4], b"RIFF");
+            assert_eq!(&audio[24..28], &22_050_u32.to_le_bytes());
+            assert!(audio.len() > 4410 && audio[44..].iter().any(|&byte| byte != 0));
+        }
+    }
+
+    #[test]
+    #[ignore = "installs and runs both tiny-voca-ru voices under EFIR_TEST_SPEECH_ROOT"]
+    fn install_and_synthesize_tiny_voca_ru() {
+        let root = PathBuf::from(std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap());
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py");
+        let speech = Speech::new(root, script);
+        speech
+            .setup_tiny_voca_ru(|event| eprintln!("{} {:?}", event.stage, event.percent))
+            .unwrap();
+        assert!(speech.tiny_voca_ru_ready());
+        let [female, male] = [TinyVocaRuVoice::Female, TinyVocaRuVoice::Male].map(|speaker| {
+            let voice = Voice::TinyVocaRu { speaker };
+            speech.warm_voice(voice).unwrap();
+            let audio = speech
+                .synthesize("Встретимся 12 мая в 19:30?", voice, true)
+                .unwrap();
+            assert_eq!(&audio[..4], b"RIFF");
+            assert_eq!(&audio[24..28], &22050_u32.to_le_bytes());
+            assert!(audio.len() > 4410 && audio[44..].iter().any(|&byte| byte != 0));
+            audio
+        });
+        assert_ne!(female, male);
+    }
+
+    #[test]
+    #[ignore = "installs and runs Piper under EFIR_TEST_SPEECH_ROOT"]
+    fn install_and_synthesize_piper() {
+        let root = PathBuf::from(std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap());
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py");
+        let speech = Speech::new(root, script);
+        speech
+            .setup_piper(|event| eprintln!("{} {:?}", event.stage, event.percent))
+            .unwrap();
+        assert!(speech.piper_ready());
+        speech.warm_voice(Voice::Piper).unwrap();
+        let audio = speech
+            .synthesize("У нас сегодня 2 встречи.", Voice::Piper, true)
+            .unwrap();
+        assert_eq!(&audio[..4], b"RIFF");
+        assert_eq!(&audio[24..28], &22050_u32.to_le_bytes());
+        assert!(audio.len() > 4410 && audio[44..].iter().any(|&byte| byte != 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "installs and streams three RVC voices with both Silero versions"]
+    fn stream_silero_rvc() {
+        let root = std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap();
+        let script = std::env::var_os("EFIR_TEST_SPEECH_SCRIPT").unwrap();
+        let speech = Speech::new(root.into(), script.into());
+        for version in [SileroVersion::V56, SileroVersion::V4] {
+            speech
+                .setup_rvc(version, |event| eprintln!("{}", event.stage))
+                .unwrap();
+            assert!(speech.rvc_ready());
+            for speaker in [
+                SileroVoice::Chonishvili,
+                SileroVoice::Klyukvin,
+                SileroVoice::Burunov,
+            ] {
+                let voice = Voice::Silero {
+                    speaker,
+                    version,
+                    intonation: Intonation::Conversational,
+                    tuning: Some(RvcTuning::LIVELY),
+                    maximum: true,
+                    smooth: false,
+                };
+                assert!(voice.streams());
+                speech.warm_voice(voice).unwrap();
+                let start = std::time::Instant::now();
+                let mut blocks = 0;
+                let mut bytes = 0;
+                speech
+                    .stream_voice(
+                        voice,
+                        "Мы приехали не летом, а ‹осенью›.",
+                        true,
+                        |pcm| {
+                            if blocks == 0 {
+                                eprintln!(
+                                    "{version:?} {} first PCM {:?}",
+                                    json!(speaker),
+                                    start.elapsed()
+                                );
+                                assert!(pcm.iter().any(|&v| v != 0));
+                            }
+                            bytes += pcm.len();
+                            blocks += 1;
+                            true
+                        },
+                    )
+                    .unwrap();
+                assert!(blocks > 1 && bytes > 44100);
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "installs and runs both Russian Silero versions on macOS"]
@@ -769,6 +1479,9 @@ mod tests {
                 speaker: SileroVoice::Eugene,
                 version,
                 intonation: Intonation::Conversational,
+                tuning: None,
+                maximum: false,
+                smooth: false,
             };
             speech.warm_voice(voice).unwrap();
             let wav = speech
@@ -794,7 +1507,7 @@ mod tests {
         let text = "Доброе утро! Слышишь, как поют птицы? Пойдём сегодня гулять?";
         let mut blocks = 0;
         speech
-            .stream_voice(Voice::HOST, text, |_| {
+            .stream_voice(Voice::HOST, text, true, |_| {
                 blocks += 1;
                 false
             })
@@ -804,7 +1517,7 @@ mod tests {
         let mut first = None;
         let start = std::time::Instant::now();
         speech
-            .stream_voice(Voice::HOST, text, |block| {
+            .stream_voice(Voice::HOST, text, true, |block| {
                 first.get_or_insert_with(|| start.elapsed());
                 pcm.extend(block);
                 true
@@ -818,6 +1531,26 @@ mod tests {
         assert!(pcm.len() > 3 * 44100 && pcm.iter().any(|&b| b != 0));
         let wav = speech.synthesize(text, Voice::HOST, true).unwrap();
         assert_eq!(wav.len(), pcm.len() + 44);
+
+        let eugene = Voice::OpenVoice {
+            profile: ProfileId::Recording,
+            source: OpenVoiceSource::Eugene,
+            intonation: Intonation::Natural,
+        };
+        speech.warm_voice(eugene).unwrap();
+        let mut converted = Vec::new();
+        speech
+            .stream_voice(eugene, text, true, |block| {
+                converted.extend(block);
+                true
+            })
+            .unwrap();
+        assert!(converted.len() > 3 * 44100 && converted.iter().any(|&b| b != 0));
+        assert!(converted != pcm);
+        let wav = speech.synthesize(text, eugene, true).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[24..28], &eugene.output_rate().to_le_bytes());
+        assert!(wav.len() > 3 * 44100 && wav[44..].iter().any(|&b| b != 0));
     }
 
     #[test]
@@ -851,40 +1584,58 @@ mod tests {
         speech
             .setup_qwen_ru(|event| eprintln!("{} {:?}", event.stage, event.percent))
             .unwrap();
-        assert!(speech.qwen_ru_ready());
+        assert!(speech.qwen_ru_ready(QwenSize::Ru17));
         speech
-            .warm_voice(Voice::QwenRu(ProfileId::Recording))
+            .warm_voice(Voice::QwenRu(ProfileId::Recording, QwenSize::Ru17))
             .unwrap();
         let text = "Как тихо! Слышишь, как шумит река?";
         let audio = speech
-            .synthesize(text, Voice::QwenRu(ProfileId::Recording), true)
+            .synthesize(
+                text,
+                Voice::QwenRu(ProfileId::Recording, QwenSize::Ru17),
+                true,
+            )
             .unwrap();
         assert_eq!(&audio[..4], b"RIFF");
         assert_eq!(&audio[24..28], &22050_u32.to_le_bytes());
         assert!(audio.len() > 22050 && audio[44..].iter().any(|&byte| byte != 0));
         let replay = speech
-            .synthesize(text, Voice::QwenRu(ProfileId::Recording), true)
+            .synthesize(
+                text,
+                Voice::QwenRu(ProfileId::Recording, QwenSize::Ru17),
+                true,
+            )
             .unwrap();
         assert!(audio == replay, "sampling changed on replay");
 
         let paragraph = "Знаешь, я сегодня рано проснулся. За окном ещё было тихо, и только во дворе пели птицы. Я открыл окно и вдруг понял, как давно не слышал эту тишину.";
         let mut blocks = 0;
         speech
-            .stream_voice(Voice::QwenRu(ProfileId::Recording), paragraph, |_| {
-                blocks += 1;
-                false
-            })
+            .stream_voice(
+                Voice::QwenRu(ProfileId::Recording, QwenSize::Ru17),
+                paragraph,
+                true,
+                |_| {
+                    blocks += 1;
+                    false
+                },
+            )
             .unwrap();
         assert_eq!(blocks, 1, "manual stop did not release the generator");
         let start = std::time::Instant::now();
         let mut first = None;
         let mut pcm = Vec::new();
         speech
-            .stream_voice(Voice::QwenRu(ProfileId::Recording), paragraph, |block| {
-                first.get_or_insert_with(|| start.elapsed());
-                pcm.extend(block);
-                true
-            })
+            .stream_voice(
+                Voice::QwenRu(ProfileId::Recording, QwenSize::Ru17),
+                paragraph,
+                true,
+                |block| {
+                    first.get_or_insert_with(|| start.elapsed());
+                    pcm.extend(block);
+                    true
+                },
+            )
             .unwrap();
         let elapsed = start.elapsed();
         eprintln!(
@@ -899,34 +1650,25 @@ mod tests {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    #[ignore = "installs and runs both models under EFIR_TEST_SPEECH_ROOT on Apple Silicon"]
-    fn install_and_synthesize_local_voices() {
+    #[ignore = "installs and runs Kokoro RU under EFIR_TEST_SPEECH_ROOT"]
+    fn install_and_synthesize_kokoro_ru() {
         let root = PathBuf::from(std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap());
         let script = std::env::var_os("EFIR_TEST_SPEECH_SCRIPT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py"));
-        for voice in [
-            Voice::KokoroRu {
-                speaker: KokoroRuVoice::Sveta,
-            },
-            Voice::Qwen {
-                speaker: QwenVoice::Vivian,
-            },
-        ] {
-            let speech = Speech::new(root.clone(), script.clone());
-            let report = |event: Progress| eprintln!("{} {:?}", event.stage, event.percent);
-            if matches!(voice, Voice::Qwen { .. }) {
-                speech.setup_qwen(report).unwrap();
-            } else {
-                speech.setup_kokoro_ru(report).unwrap();
-            }
-            speech.warm_voice(voice).unwrap();
-            let audio = speech
-                .synthesize("У нас сегодня 2 встречи.", voice, true)
-                .unwrap();
-            assert_eq!(&audio[..4], b"RIFF");
-            assert_eq!(&audio[24..28], &22050_u32.to_le_bytes());
-            assert!(audio.len() > 4410 && audio[44..].iter().any(|&byte| byte != 0));
-        }
+        let speech = Speech::new(root, script);
+        speech
+            .setup_kokoro_ru(|event| eprintln!("{} {:?}", event.stage, event.percent))
+            .unwrap();
+        let voice = Voice::KokoroRu {
+            speaker: KokoroRuVoice::Sveta,
+        };
+        speech.warm_voice(voice).unwrap();
+        let audio = speech
+            .synthesize("У нас сегодня 2 встречи.", voice, true)
+            .unwrap();
+        assert_eq!(&audio[..4], b"RIFF");
+        assert_eq!(&audio[24..28], &22050_u32.to_le_bytes());
+        assert!(audio.len() > 4410 && audio[44..].iter().any(|&byte| byte != 0));
     }
 }

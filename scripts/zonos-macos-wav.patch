@@ -1,0 +1,96 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -113,6 +113,11 @@
+ target_include_directories(zonos3-audio PUBLIC src ggml/include PRIVATE vendor)
+ target_link_libraries(zonos3-audio PUBLIC ggml zonos3-text)
+ zonos3_use_zac(zonos3-audio)
++if (APPLE)
++    find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
++    find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
++    target_link_libraries(zonos3-audio PUBLIC ${AUDIOTOOLBOX_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
++endif()
+ 
+ # --- Pronunciation lexicon (plan 7.9): vendored LMDB 0.9.36 (OpenLDAP libraries/liblmdb, tag LMDB_0.9.36)
+ #     and the phonemes.py port. espeak-ng is dlopen'ed at run time (ZONOS3_ESPEAK_NG_LIBRARY), never linked. ---
+--- a/src/server/speakers.cpp
++++ b/src/server/speakers.cpp
+@@ -316,7 +316,9 @@
+ // Uploaded audio (any container ffmpeg reads) -> 44.1 kHz mono PCM (at most max_seconds).
+ std::vector<float> decode_audio_bytes(const std::vector<uint8_t> & bytes, int max_seconds) {
+     fs::path tmp;
+-    FILE * f = open_temp_file(".audio", tmp);
++    const bool is_wav = bytes.size() >= 12 && memcmp(bytes.data(), "RIFF", 4) == 0 &&
++                        memcmp(bytes.data() + 8, "WAVE", 4) == 0;
++    FILE * f = open_temp_file(is_wav ? ".wav" : ".audio", tmp);
+     if (!f) fail(500, "cannot write a temporary audio file");
+     const bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+     const bool closed = fclose(f) == 0;
+--- a/src/audio-decode.cpp
++++ b/src/audio-decode.cpp
+@@ -18,6 +18,10 @@
+ #include <string>
+ #include <system_error>
+ #include <vector>
++#ifdef __APPLE__
++#include <AudioToolbox/AudioToolbox.h>
++#include <CoreFoundation/CoreFoundation.h>
++#endif
+ static std::string shell_quote_path(const char * path) {
+     std::string q = "'";
+     for (const char * p = path; *p; ++p) q += (*p == '\'') ? "'\\''" : std::string(1, *p);
+@@ -322,8 +326,55 @@
+ } // namespace
+ #endif
+ 
++#ifdef __APPLE__
++// Éfir's built-in and imported profiles are WAV files. Decode them with the
++// system audio converter so selecting a profile works on a clean macOS install.
++static std::vector<float> decode_wav_macos(const char * path, int sample_rate, int max_seconds) {
++    auto url = CFURLCreateFromFileSystemRepresentation(nullptr,
++        reinterpret_cast<const UInt8 *>(path), strlen(path), false);
++    if (!url) return {};
++
++    ExtAudioFileRef file = nullptr;
++    OSStatus status = ExtAudioFileOpenURL(url, &file);
++    CFRelease(url);
++    if (status != noErr) return {};
++
++    AudioStreamBasicDescription format{};
++    format.mSampleRate = sample_rate;
++    format.mFormatID = kAudioFormatLinearPCM;
++    format.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
++    format.mFramesPerPacket = 1;
++    format.mBytesPerPacket = sizeof(float);
++    format.mBytesPerFrame = sizeof(float);
++    format.mChannelsPerFrame = 1;
++    format.mBitsPerChannel = 32;
++    status = ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat,
++                                     sizeof(format), &format);
++
++    std::vector<float> pcm;
++    constexpr UInt32 chunk_size = 4096;
++    float chunk[chunk_size];
++    const size_t limit = size_t(sample_rate) * std::min(max_seconds, 15);
++    while (status == noErr && pcm.size() < limit) {
++        UInt32 frames = std::min<size_t>(chunk_size, limit - pcm.size());
++        AudioBufferList buffers{1, {{1, UInt32(frames * sizeof(float)), chunk}}};
++        status = ExtAudioFileRead(file, &frames, &buffers);
++        if (status != noErr || frames == 0) break;
++        pcm.insert(pcm.end(), chunk, chunk + frames);
++    }
++    ExtAudioFileDispose(file);
++    return status == noErr ? pcm : std::vector<float>{};
++}
++#endif
++
+ std::vector<float> audio_decode_file(const char * path, int sample_rate, int max_seconds) {
+     if (!path || !*path || sample_rate <= 0 || max_seconds <= 0) return {};
++#ifdef __APPLE__
++    if (std::filesystem::path(path).extension() == ".wav") {
++        auto pcm = decode_wav_macos(path, sample_rate, max_seconds);
++        if (!pcm.empty()) return pcm;
++    }
++#endif
+ #ifdef _WIN32
+     // Do not use _popen here: it delegates to cmd.exe, whose /c quote stripping
+     // breaks an absolute executable path followed by another quoted input path.

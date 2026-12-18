@@ -17,6 +17,7 @@ use crate::microphone::{LiveMicEvent, WAV_RATE, check_permission, pcm_wave, resa
 
 const AUDIO_RATE: f64 = 22_050.0;
 const START_SETTLE: Duration = Duration::from_millis(450);
+const ROUTE_SETTLE: Duration = Duration::from_millis(300);
 const ECHO_TAIL: Duration = Duration::from_millis(180);
 
 #[derive(Default)]
@@ -264,11 +265,18 @@ fn timed_tap(stream: Tap) -> AudioTap {
 
 impl AudioEngine {
     fn start() -> Result<(Self, Captured), String> {
-        // Voice processing can reconfigure the device shortly after start.
-        // Give CoreAudio time to settle before the capture thread reports success.
-        Self::start_stable(true)
-            .or_else(|_| Self::start_stable(true))
-            .or_else(|_| Self::start_stable(false))
+        // A failed voice-processing graph can leave the default input on an
+        // aggregate device until Core Audio restores the hardware route.
+        // Release each graph before waiting and reading the format again.
+        let mut result = autoreleasepool(|_| Self::start_stable(true));
+        for system_echo in [true, false, false] {
+            if result.is_ok() {
+                break;
+            }
+            thread::sleep(ROUTE_SETTLE);
+            result = autoreleasepool(|_| Self::start_stable(system_echo));
+        }
+        result
     }
 
     fn start_stable(echo_cancellation: bool) -> Result<(Self, Captured), String> {
@@ -351,6 +359,7 @@ impl AudioEngine {
             }
             input.installTapOnBus_bufferSize_format_block(0, 512, None, RcBlock::as_ptr(&tap));
             if let Err(error) = engine.startAndReturnError() {
+                engine.stop();
                 input.removeTapOnBus(0);
                 if software_echo.is_some() {
                     mixer.removeTapOnBus(0);
