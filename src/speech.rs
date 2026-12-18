@@ -7,24 +7,53 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
-use crate::settings::{KokoroRuVoice, QWEN_SUPPORTED, QwenVoice, SileroVoice};
+use crate::settings::{
+    Intonation, KokoroRuVoice, QWEN_SUPPORTED, QwenVoice, SileroVersion, SileroVoice,
+};
 
-const SILERO_MODEL: &str = "models/silero/v5_6_ru.pt";
+impl SileroVersion {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::V56 => "ready-silero-v2",
+            Self::V4 => "ready-silero-v4-ru",
+        }
+    }
+
+    fn engine(self) -> &'static str {
+        match self {
+            Self::V56 => "silero",
+            Self::V4 => "silero-v4",
+        }
+    }
+}
+
 const KOKORO_MODEL: &str = "models/kokoro-multi-lang-v1_0";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Voice {
-    Vosk { speaker: u8 },
-    Silero { speaker: SileroVoice },
+    Vosk {
+        speaker: u8,
+    },
+    Silero {
+        speaker: SileroVoice,
+        version: SileroVersion,
+        intonation: Intonation,
+    },
     Kokoro,
-    KokoroRu { speaker: KokoroRuVoice },
-    Qwen { speaker: QwenVoice },
+    KokoroRu {
+        speaker: KokoroRuVoice,
+    },
+    Qwen {
+        speaker: QwenVoice,
+    },
     QwenRu(ProfileId),
 }
 
 impl Voice {
     pub const HOST: Self = Self::Silero {
         speaker: SileroVoice::Host,
+        version: SileroVersion::V56,
+        intonation: Intonation::Neutral,
     };
 
     pub fn streams(self) -> bool {
@@ -79,15 +108,19 @@ impl Speech {
                 .is_file()
     }
 
-    pub fn silero_ready(&self) -> bool {
+    pub fn silero_ready(&self, version: SileroVersion) -> bool {
+        let model = match version {
+            SileroVersion::V56 => "models/silero/v5_6_ru.pt",
+            SileroVersion::V4 => "models/silero/v4_ru.pt",
+        };
         cfg!(target_os = "macos")
-            && self.root.join("ready-silero-v2").is_file()
+            && self.root.join(version.marker()).is_file()
             && self.python("silero-runtime").is_file()
-            && self.root.join(SILERO_MODEL).is_file()
+            && self.root.join(model).is_file()
     }
 
     pub fn openvoice_ready(&self) -> bool {
-        self.silero_ready()
+        self.silero_ready(SileroVersion::V56)
             && self.root.join("ready-openvoice-v1").is_file()
             && self.profiles_dir().join("recording.wav").is_file()
             && Self::assets_ready(
@@ -211,17 +244,21 @@ impl Speech {
         )
     }
 
-    pub fn setup_silero(&self, progress: impl Fn(Progress)) -> Result<(), String> {
+    pub fn setup_silero(
+        &self,
+        version: SileroVersion,
+        progress: impl Fn(Progress),
+    ) -> Result<(), String> {
         if !cfg!(target_os = "macos") {
             return Err("Silero доступен в версии для macOS.".into());
         }
         self.install(
             progress,
-            || self.silero_ready(),
+            || self.silero_ready(version),
             "silero-runtime",
             "requirements-silero.txt",
-            "prepare-silero",
-            "ready-silero-v2",
+            &format!("prepare-{}", version.engine()),
+            version.marker(),
         )
     }
 
@@ -229,7 +266,7 @@ impl Speech {
         if !self.profiles_dir().join("recording.wav").is_file() {
             return Err("Не найден образец голоса «Ведущий».".into());
         }
-        self.setup_silero(&progress)?;
+        self.setup_silero(SileroVersion::V56, &progress)?;
         self.install(
             progress,
             || self.openvoice_ready(),
@@ -391,12 +428,15 @@ impl Speech {
         }
     }
 
-    pub fn synthesize(&self, text: &str, voice: Voice) -> Result<Vec<u8>, String> {
+    pub fn synthesize(&self, text: &str, voice: Voice, opening: bool) -> Result<Vec<u8>, String> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > 4000 {
             return Err("Проверьте текст для озвучивания.".into());
         }
-        let encoded = self.voice_request(voice, json!({"operation":"synthesize", "text":text}))?;
+        let encoded = self.voice_request(
+            voice,
+            json!({"operation":"synthesize", "text":text, "opening":opening}),
+        )?;
         STANDARD.decode(encoded).map_err(speech_error)
     }
 
@@ -458,11 +498,16 @@ impl Speech {
             Voice::HOST if !self.openvoice_ready() => {
                 return Err("Проверьте установку OpenVoice и запись «Ведущего».".into());
             }
-            Voice::Silero { speaker } => {
-                if !self.silero_ready() {
+            Voice::Silero {
+                speaker,
+                version,
+                intonation,
+            } => {
+                if !self.silero_ready(version) {
                     return Err("Сначала установите Silero в настройках звука.".into());
                 }
-                payload["engine"] = json!("silero");
+                payload["engine"] = json!(version.engine());
+                payload["intonation"] = json!(intonation);
                 payload["speaker"] = json!(speaker);
                 self.request(&self.silero, &self.python("silero-runtime"), payload)
             }
@@ -712,6 +757,30 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[ignore = "installs and runs both Russian Silero versions on macOS"]
+    fn switch_silero_versions() {
+        let root = std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap();
+        let script = std::env::var_os("EFIR_TEST_SPEECH_SCRIPT").unwrap();
+        let speech = Speech::new(root.into(), script.into());
+        for version in [SileroVersion::V4, SileroVersion::V56, SileroVersion::V4] {
+            speech.setup_silero(version, |_| {}).unwrap();
+            assert!(speech.silero_ready(version));
+            let voice = Voice::Silero {
+                speaker: SileroVoice::Eugene,
+                version,
+                intonation: Intonation::Conversational,
+            };
+            speech.warm_voice(voice).unwrap();
+            let wav = speech
+                .synthesize("Слышишь, как ‹тихо›?", voice, true)
+                .unwrap();
+            assert_eq!(&wav[..4], b"RIFF");
+            assert!(wav.len() > 4410 && wav[44..].iter().any(|&byte| byte != 0));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     #[ignore = "requires the local host recording and installs Silero + OpenVoice"]
     fn stream_silero_host() {
         let root = std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap();
@@ -747,7 +816,7 @@ mod tests {
             start.elapsed()
         );
         assert!(pcm.len() > 3 * 44100 && pcm.iter().any(|&b| b != 0));
-        let wav = speech.synthesize(text, Voice::HOST).unwrap();
+        let wav = speech.synthesize(text, Voice::HOST, true).unwrap();
         assert_eq!(wav.len(), pcm.len() + 44);
     }
 
@@ -788,13 +857,13 @@ mod tests {
             .unwrap();
         let text = "Как тихо! Слышишь, как шумит река?";
         let audio = speech
-            .synthesize(text, Voice::QwenRu(ProfileId::Recording))
+            .synthesize(text, Voice::QwenRu(ProfileId::Recording), true)
             .unwrap();
         assert_eq!(&audio[..4], b"RIFF");
         assert_eq!(&audio[24..28], &22050_u32.to_le_bytes());
         assert!(audio.len() > 22050 && audio[44..].iter().any(|&byte| byte != 0));
         let replay = speech
-            .synthesize(text, Voice::QwenRu(ProfileId::Recording))
+            .synthesize(text, Voice::QwenRu(ProfileId::Recording), true)
             .unwrap();
         assert!(audio == replay, "sampling changed on replay");
 
@@ -853,7 +922,7 @@ mod tests {
             }
             speech.warm_voice(voice).unwrap();
             let audio = speech
-                .synthesize("У нас сегодня 2 встречи.", voice)
+                .synthesize("У нас сегодня 2 встречи.", voice, true)
                 .unwrap();
             assert_eq!(&audio[..4], b"RIFF");
             assert_eq!(&audio[24..28], &22050_u32.to_le_bytes());

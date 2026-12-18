@@ -23,6 +23,21 @@ const MAX_FRAMES: usize = 28 * WAV_RATE as usize / FRAME;
 pub struct PauseHint(Arc<AtomicUsize>);
 
 impl PauseHint {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(LONG_SILENCE)))
+    }
+
+    pub fn ready(&self) -> bool {
+        matches!(
+            self.0.load(Ordering::Acquire),
+            QUICK_SHORT | QUICK_QUESTION | QUICK_LONG
+        )
+    }
+
+    pub fn same_pause(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn recognized(&self, text: &str) {
         let text = text.trim();
         if text.ends_with([',', ':', ';', '—', '-', '…']) || text.ends_with("...") {
@@ -50,12 +65,16 @@ impl PauseHint {
         } else {
             QUICK_LONG
         };
-        self.0.store(frames, Ordering::Relaxed);
+        // Zero marks a resumed utterance. A late recognition cannot revive it.
+        let _ = self
+            .0
+            .compare_exchange(LONG_SILENCE, frames, Ordering::Release, Ordering::Relaxed);
     }
 }
 
 pub enum TurnEvent {
     Start,
+    Resumed,
     End(Vec<i16>),
 }
 
@@ -81,7 +100,7 @@ impl TurnDetector {
         if self.quiet != PREVIEW_SILENCE || self.hint.is_some() {
             return None;
         }
-        let hint = PauseHint(Arc::new(AtomicUsize::new(LONG_SILENCE)));
+        let hint = PauseHint::new();
         self.hint = Some(hint.clone());
         let end = self.current.len() - (PREVIEW_SILENCE - TAIL) * FRAME;
         Some((&self.current[..end], hint))
@@ -126,9 +145,13 @@ impl TurnDetector {
         }
 
         self.current.extend(frame);
+        let mut event = None;
         if score >= 0.44 {
             self.longest_pause = self.longest_pause.max(self.quiet);
-            self.hint = None;
+            if let Some(hint) = self.hint.take() {
+                hint.0.store(0, Ordering::Release);
+                event = Some(TurnEvent::Resumed);
+            }
             self.quiet = 0;
         } else {
             self.quiet += 1;
@@ -143,7 +166,7 @@ impl TurnDetector {
             self.voiced = 0;
             return Some(TurnEvent::End(std::mem::take(&mut self.current)));
         }
-        None
+        event
     }
 }
 
@@ -333,13 +356,18 @@ mod tests {
             detector.push([0; FRAME], 0.1);
         }
         let (_, stale) = detector.preview().unwrap();
-        detector.push([100; FRAME], 0.9);
+        assert!(matches!(
+            detector.push([100; FRAME], 0.9),
+            Some(TurnEvent::Resumed)
+        ));
         for _ in 0..PREVIEW_SILENCE {
             detector.push([0; FRAME], 0.1);
         }
         let (_, current) = detector.preview().unwrap();
         current.recognized("А если");
         stale.recognized("Привет");
+        assert!(!stale.ready() && !current.ready());
+        assert!(!current.same_pause(&stale));
         assert_eq!(
             pause(&mut detector, "", LONG_SILENCE),
             Some(LONG_SILENCE - PREVIEW_SILENCE)

@@ -14,13 +14,43 @@ use uuid::Uuid;
 
 use crate::engine::{Engine, Event, Events, Install, voice};
 use crate::go::{Message, Model, Role};
-use crate::sentences::{Sentences, is_english_text, take_passage};
-use crate::settings::{KeySource, Settings};
+use crate::live_voice::PauseHint;
+use crate::sentences::{Sentences, SpeechHints, is_english_text, take_passage};
+use crate::settings::{KeySource, Settings, SileroVersion};
 use crate::speech::Voice;
+
+// Keep pronunciation local. Only content is included in subsequent Go requests.
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+    spoken: Option<String>,
+}
+
+impl ChatMessage {
+    fn new(role: Role, text: String, hints: SpeechHints) -> Self {
+        let (content, spoken) = match hints.chat_text(&text) {
+            std::borrow::Cow::Borrowed(_) => (text, None),
+            std::borrow::Cow::Owned(clean) => (clean, Some(text)),
+        };
+        Self {
+            role,
+            content,
+            spoken,
+        }
+    }
+
+    pub fn replay_text(&self, voice: Voice) -> &str {
+        if matches!(voice, Voice::Silero { .. }) {
+            self.spoken.as_deref().unwrap_or(&self.content)
+        } else {
+            &self.content
+        }
+    }
+}
 
 pub struct Chat {
     pub id: Uuid,
-    pub messages: Vec<Message>,
+    pub messages: Vec<ChatMessage>,
     pub draft: TextEdit,
 }
 
@@ -53,9 +83,42 @@ impl Chat {
 pub struct Reply {
     pub id: u32,
     pub content: String,
-    pub partial: String,
+    partial: String,
+    hints: SpeechHints,
     live: bool,
     task: JoinHandle<()>,
+}
+
+impl Reply {
+    pub fn display_text(&self) -> std::borrow::Cow<'_, str> {
+        self.hints.chat_text(&self.partial)
+    }
+}
+
+fn reply_settings(settings: &Settings, live: bool) -> Settings {
+    let mut request = settings.clone();
+    if live {
+        request.prompt.push_str(concat!(
+            "\n\nВ живом разговоре по возможности начни ответ с законченного предложения по существу длиной до семи слов. ",
+            "Говори разговорными фразами, без вводных похвал и пересказа вопроса. Если нужно, добавь подробности.",
+        ));
+    }
+    if request.use_silero_stress() {
+        request.prompt.push_str(concat!(
+            "\n\nДля русской озвучки пиши ё и используй естественную пунктуацию. ",
+            "Только в словах с неоднозначным чтением ставь ударение по смыслу знаком U+0301 после гласной. ",
+            "Например, я плачу́ за кофе, а пла́чу от счастья. На горе́ стоял за́мок, на двери висел замо́к. ",
+            "Не добавляй разметку в код, ссылки и цитаты. Не используй для ударений плюсы, теги или пояснения.",
+        ));
+    }
+    if request.use_silero_focus() {
+        request.prompt.push_str(concat!(
+            "\n\nПиши для устной беседы. Чередуй короткие и развёрнутые фразы, расставляй паузы пунктуацией. ",
+            "Когда есть важное различие или неожиданная деталь, выдели одно русское слово знаками ‹ ›. ",
+            "Например, «Мы приедем не завтра, а ‹сегодня›». Используй это редко, без разметки в коде и ссылках.",
+        ));
+    }
+    request
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +126,13 @@ pub enum LivePhase {
     Starting,
     Active,
     Stopping,
+}
+
+// The UI and speech queue only see State::reply, never this provisional stream.
+struct EarlyReply {
+    pause: PauseHint,
+    reply: Reply,
+    completed: Option<String>,
 }
 
 pub struct Live {
@@ -73,6 +143,48 @@ pub struct Live {
     #[cfg(target_os = "macos")]
     system_echo_cancellation: bool,
     input: String,
+    early: Option<EarlyReply>,
+    tried_early: bool,
+}
+
+impl Live {
+    fn new(id: u32) -> Self {
+        Self {
+            id,
+            phase: LivePhase::Starting,
+            talking: false,
+            pending: 0,
+            #[cfg(target_os = "macos")]
+            system_echo_cancellation: true,
+            input: String::new(),
+            early: None,
+            tried_early: false,
+        }
+    }
+
+    fn discard_early(&mut self) {
+        if let Some(early) = self.early.take() {
+            early.reply.task.abort();
+        }
+    }
+
+    fn confirm(&mut self, pause: Option<&PauseHint>, text: &str) -> Option<EarlyReply> {
+        if let Some(early) = self.early.take() {
+            if pause.is_some_and(|p| p.ready() && p.same_pause(&early.pause))
+                && early.reply.content == text
+            {
+                return Some(early);
+            }
+            early.reply.task.abort();
+        }
+        None
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.discard_early();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +285,7 @@ pub struct State {
     pub loading_key: bool,
     pub base_ready: bool,
     pub silero_ready: bool,
+    pub silero_v4_ready: bool,
     pub openvoice_ready: bool,
     pub kokoro_ready: bool,
     pub kokoro_ru_ready: bool,
@@ -215,7 +328,8 @@ impl State {
             .expect("Не удалось запустить фоновые задачи");
         let key_source = KeySource::Missing;
         let base_ready = engine.speech.ready();
-        let silero_ready = engine.speech.silero_ready();
+        let silero_ready = engine.speech.silero_ready(SileroVersion::V56);
+        let silero_v4_ready = engine.speech.silero_ready(SileroVersion::V4);
         let openvoice_ready = engine.speech.openvoice_ready();
         let kokoro_ready = engine.speech.kokoro_ready();
         let kokoro_ru_ready = engine.speech.kokoro_ru_ready();
@@ -234,6 +348,7 @@ impl State {
             notice,
             base_ready,
             silero_ready,
+            silero_v4_ready,
             openvoice_ready,
             kokoro_ready,
             kokoro_ru_ready,
@@ -312,7 +427,10 @@ impl State {
     pub fn voice_ready(&self, selected: Voice) -> bool {
         match selected {
             Voice::HOST => self.openvoice_ready,
-            Voice::Silero { .. } => self.silero_ready,
+            Voice::Silero { version, .. } => match version {
+                SileroVersion::V56 => self.silero_ready,
+                SileroVersion::V4 => self.silero_v4_ready,
+            },
             Voice::Vosk { .. } => self.base_ready,
             Voice::Kokoro => self.kokoro_ready,
             Voice::KokoroRu { .. } => self.kokoro_ru_ready,
@@ -515,16 +633,21 @@ impl State {
             self.notice = "Укажите ID модели OpenCode Go.".into();
             return;
         }
-        let missing = match voice(&settings) {
+        let selected = voice(&settings);
+        let missing = match selected {
             Voice::HOST if !self.openvoice_ready => Some(Install::OpenVoice),
-            Voice::Silero { .. } if !self.silero_ready => Some(Install::Silero),
+            Voice::Silero { version, .. } if !self.voice_ready(selected) => {
+                Some(Install::Silero(version))
+            }
             Voice::KokoroRu { .. } if !self.kokoro_ru_ready => Some(Install::KokoroRu),
             Voice::QwenRu(_) if !self.qwen_ru_ready => Some(Install::QwenRu),
             Voice::Qwen { .. } if !self.qwen_ready => Some(Install::Qwen),
             _ => None,
         };
         if let Some(kind) = missing {
-            editor.section = Section::Voice;
+            if let Some(editor) = &mut self.editor {
+                editor.section = Section::Voice;
+            }
             self.pending_save = Some(settings);
             self.install(kind);
             self.saving = true;
@@ -627,6 +750,15 @@ impl State {
     fn request(&mut self, text: String, live: bool) {
         self.cancel_reply();
         self.notice.clear();
+        let reply = self.start_reply(text, live);
+        let id = reply.id;
+        self.reply = Some(reply);
+        if live || self.settings.auto_speak {
+            self.begin_playback(id, voice(&self.settings), live, None);
+        }
+    }
+
+    fn start_reply(&mut self, text: String, live: bool) -> Reply {
         let id = self.id();
         let mut history: Vec<_> = self
             .chat()
@@ -644,13 +776,11 @@ impl State {
             role: Role::User,
             content: text.clone(),
         });
-        let mut settings = self.settings.clone();
-        if live {
-            settings.prompt.push_str(concat!(
-                "\n\nВ живом разговоре по возможности начни ответ с законченного предложения по существу длиной до семи слов. ",
-                "Говори разговорными фразами, без вводных похвал и пересказа вопроса. Если нужно, добавь подробности.",
-            ));
-        }
+        let settings = reply_settings(&self.settings, live);
+        let hints = SpeechHints {
+            stress: settings.use_silero_stress(),
+            focus: settings.use_silero_focus(),
+        };
         let task = self.engine.reply(
             self.runtime.handle(),
             self.events.clone(),
@@ -659,15 +789,56 @@ impl State {
             settings,
             history,
         );
-        self.reply = Some(Reply {
+        Reply {
             id,
             content: text,
             partial: String::new(),
+            hints,
             live,
             task,
+        }
+    }
+
+    fn start_early(&mut self, id: u32, pause: PauseHint, text: String) {
+        if !self.settings.fast_chat()
+            || !self.settings.early_replies
+            || !pause.ready()
+            || self.playback.is_some()
+            || self.reply.is_some()
+            || text.trim().is_empty()
+        {
+            return;
+        }
+        let Some(live) = self.matching_live(id) else {
+            return;
+        };
+        // At most one extra request per utterance, even with repeated pauses.
+        if !live.talking || live.pending != 1 || live.tried_early {
+            return;
+        }
+        live.tried_early = true;
+        let reply = self.start_reply(text.trim().chars().take(12_000).collect(), true);
+        self.live.as_mut().unwrap().early = Some(EarlyReply {
+            pause,
+            reply,
+            completed: None,
         });
-        if live || self.settings.auto_speak {
-            self.begin_playback(id, voice(&self.settings), live, None);
+    }
+
+    fn promote_early(&mut self, early: EarlyReply) {
+        self.notice.clear();
+        let id = early.reply.id;
+        let mut reply = early.reply;
+        let buffered = std::mem::take(&mut reply.partial);
+        self.reply = Some(reply);
+        self.begin_playback(id, voice(&self.settings), true, None);
+        if let Some(answer) = early.completed {
+            self.finish_reply(id, Ok(answer));
+        } else {
+            self.enqueue(id, &buffered, false);
+            if let Some(reply) = &mut self.reply {
+                reply.partial = buffered;
+            }
         }
     }
 
@@ -678,19 +849,37 @@ impl State {
         self.stop_playback();
     }
 
+    fn finish_reply(&mut self, id: u32, result: Result<String, String>) {
+        if !self.reply.as_ref().is_some_and(|reply| reply.id == id) {
+            return;
+        }
+        let reply = self.reply.take().unwrap();
+        match result {
+            Ok(answer) => {
+                self.last_go_activity = Some(Instant::now());
+                if let Some(suffix) = answer.strip_prefix(&reply.partial) {
+                    self.enqueue(id, suffix, true);
+                } else {
+                    self.enqueue(id, "", true);
+                }
+                self.save_reply(reply, answer);
+            }
+            Err(error) => {
+                let partial = reply.partial.clone();
+                self.save_reply(reply, partial);
+                self.enqueue(id, "", true);
+                self.notice = error;
+            }
+        }
+    }
+
     fn save_reply(&mut self, reply: Reply, text: String) {
         if text.trim().is_empty() {
             return;
         }
         self.chat_mut().messages.extend([
-            Message {
-                role: Role::User,
-                content: reply.content,
-            },
-            Message {
-                role: Role::Assistant,
-                content: text.trim().into(),
-            },
+            ChatMessage::new(Role::User, reply.content, SpeechHints::default()),
+            ChatMessage::new(Role::Assistant, text.trim().into(), reply.hints),
         ]);
         if reply.live {
             self.accept_live();
@@ -880,6 +1069,7 @@ impl State {
                     audio.voice
                 };
                 let cancelled = Arc::clone(&audio.cancelled);
+                let opening = audio.clip == 0 && audio.ready.is_empty();
                 audio.synthesizing = true;
                 self.runtime.spawn_blocking(move || {
                     if cancelled.load(Ordering::Acquire) {
@@ -898,7 +1088,7 @@ impl State {
                             })
                             .map(|()| None)
                     } else {
-                        engine.speech.synthesize(&text, voice).map(Some)
+                        engine.speech.synthesize(&text, voice, opening).map(Some)
                     };
                     events.send(Event::Synthesized(id, result));
                 });
@@ -981,15 +1171,7 @@ impl State {
         let id = self.id();
         self.prepare_live_connection();
         let quick = self.settings.fast_chat();
-        self.live = Some(Live {
-            id,
-            phase: LivePhase::Starting,
-            talking: false,
-            pending: 0,
-            #[cfg(target_os = "macos")]
-            system_echo_cancellation: true,
-            input: String::new(),
-        });
+        self.live = Some(Live::new(id));
         self.warm_playback(voice(&self.settings));
         let engine = Arc::clone(&self.engine);
         let events = self.events.clone();
@@ -1009,6 +1191,7 @@ impl State {
             return;
         }
         live.phase = LivePhase::Stopping;
+        live.discard_early();
         let id = live.id;
         let draft = std::mem::take(&mut live.input);
         if let Some(reply) = self.reply.take() {
@@ -1201,7 +1384,8 @@ impl State {
                 match result {
                     Ok(()) => {
                         self.base_ready = self.engine.speech.ready();
-                        self.silero_ready = self.engine.speech.silero_ready();
+                        self.silero_ready = self.engine.speech.silero_ready(SileroVersion::V56);
+                        self.silero_v4_ready = self.engine.speech.silero_ready(SileroVersion::V4);
                         self.openvoice_ready = self.engine.speech.openvoice_ready();
                         self.kokoro_ready = self.engine.speech.kokoro_ready();
                         self.kokoro_ru_ready = self.engine.speech.kokoro_ru_ready();
@@ -1226,26 +1410,25 @@ impl State {
                 if let Some(reply) = self.reply.as_mut().filter(|reply| reply.id == id) {
                     reply.partial.push_str(&text);
                     self.enqueue(id, &text, false);
+                } else if let Some(early) = self
+                    .live
+                    .as_mut()
+                    .and_then(|l| l.early.as_mut())
+                    .filter(|early| early.reply.id == id)
+                {
+                    early.reply.partial.push_str(&text);
                 }
             }
-            Event::Reply(id, result) if self.reply.as_ref().is_some_and(|reply| reply.id == id) => {
-                let reply = self.reply.take().unwrap();
-                match result {
-                    Ok(answer) => {
-                        self.last_go_activity = Some(Instant::now());
-                        if let Some(suffix) = answer.strip_prefix(&reply.partial) {
-                            self.enqueue(id, suffix, true);
-                        } else {
-                            self.enqueue(id, "", true);
-                        }
-                        self.save_reply(reply, answer);
+            Event::Reply(id, result) => {
+                if let Some(live) = self.live.as_mut()
+                    && let Some(early) = live.early.as_mut().filter(|early| early.reply.id == id)
+                {
+                    match result {
+                        Ok(answer) => early.completed = Some(answer),
+                        Err(_) => live.discard_early(),
                     }
-                    Err(error) => {
-                        let partial = reply.partial.clone();
-                        self.save_reply(reply, partial);
-                        self.enqueue(id, "", true);
-                        self.notice = error;
-                    }
+                } else {
+                    self.finish_reply(id, result);
                 }
             }
             Event::OpeningReady(id) => {
@@ -1324,8 +1507,16 @@ impl State {
             // Ignore any input already in flight when we locked the microphone.
             Event::SpeechStart(_) | Event::Recognizing(_) | Event::Transcript(_, _)
                 if self.playback.as_ref().is_some_and(|p| p.live) => {}
+            Event::EarlyTranscript(id, pause, text) => self.start_early(id, pause, text),
+            Event::SpeechResumed(id) => {
+                if let Some(live) = self.matching_live(id) {
+                    live.discard_early();
+                }
+            }
             Event::SpeechStart(id) => {
                 if let Some(live) = self.matching_live(id) {
+                    live.discard_early();
+                    live.tried_early = false;
                     live.talking = true;
                     live.pending += 1;
                     self.prepare_live_connection();
@@ -1353,15 +1544,23 @@ impl State {
                 if let Some(live) = self.matching_live(id).filter(|live| live.pending > 0) {
                     live.pending -= 1;
                     match result {
-                        Ok(text) if !text.trim().is_empty() => {
+                        Ok(transcript) if !transcript.text.trim().is_empty() => {
                             live.talking = false;
                             live.pending = 0;
-                            let turn: String = text.trim().chars().take(12_000).collect();
+                            let turn: String =
+                                transcript.text.trim().chars().take(12_000).collect();
                             live.input.clone_from(&turn);
-                            self.request(turn, true);
+                            if let Some(early) = live.confirm(transcript.pause.as_ref(), &turn) {
+                                self.promote_early(early);
+                            } else {
+                                self.request(turn, true);
+                            }
                         }
-                        Ok(_) => (),
-                        Err(error) => self.notice = error,
+                        Ok(_) => live.discard_early(),
+                        Err(error) => {
+                            live.discard_early();
+                            self.notice = error;
+                        }
                     }
                 }
             }
@@ -1417,9 +1616,9 @@ impl State {
 
     pub fn example(&mut self) {
         self.chat_mut().messages = vec![
-            Message { role: Role::User, content: "Что такое живой разговор?".into() },
-            Message { role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЕсли хотите уточнить вопрос, начните говорить прямо во время ответа.".into() },
-            Message { role: Role::User, content: "Тогда расскажи про локальные голоса.".into() },
+            ChatMessage { spoken: None, role: Role::User, content: "Что такое живой разговор?".into() },
+            ChatMessage { spoken: None, role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЕсли хотите уточнить вопрос, начните говорить прямо во время ответа.".into() },
+            ChatMessage { spoken: None, role: Role::User, content: "Тогда расскажи про локальные голоса.".into() },
         ];
         self.chat_mut().draft = TextEdit::new("Как выбрать голос для разговора?");
         self.key_source = KeySource::File;
@@ -1554,6 +1753,293 @@ impl Drop for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn provisional() -> (State, PauseHint) {
+        let mut state = State::new();
+        state.settings = Settings {
+            model: Settings::DEEPSEEK_FAST.into(),
+            early_replies: true,
+            ..Default::default()
+        };
+        state.silero_ready = true;
+        state.base_ready = true;
+        let mut live = Live::new(1);
+        live.phase = LivePhase::Active;
+        live.talking = true;
+        live.pending = 1;
+        live.tried_early = true;
+        let pause = PauseHint::new();
+        pause.recognized("Как дела?");
+        live.early = Some(EarlyReply {
+            pause: pause.clone(),
+            reply: Reply {
+                id: 42,
+                content: "Как дела?".into(),
+                partial: String::new(),
+                hints: SpeechHints {
+                    stress: true,
+                    focus: true,
+                },
+                live: true,
+                task: state.runtime.spawn(std::future::pending()),
+            },
+            completed: None,
+        });
+        state.live = Some(live);
+        (state, pause)
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn stress_instruction_is_per_request_and_only_for_silero_deepseek() {
+        use crate::settings::TtsEngine;
+        let mut settings = Settings {
+            tts_engine: TtsEngine::Silero,
+            model: Settings::DEEPSEEK_FAST.into(),
+            prompt: "Моя инструкция.".into(),
+            ..Default::default()
+        };
+        for version in [SileroVersion::V4, SileroVersion::V56] {
+            settings.silero_version = version;
+            for live in [true, false] {
+                let request = reply_settings(&settings, live);
+                assert!(request.prompt.starts_with(&settings.prompt));
+                assert_eq!(request.prompt.matches("U+0301").count(), 1);
+                assert_eq!(request.prompt.contains("до семи слов"), live);
+            }
+        }
+        assert_eq!(settings.prompt, "Моя инструкция.");
+        settings.silero_stress = false;
+        assert_eq!(reply_settings(&settings, false).prompt, settings.prompt);
+        settings.silero_stress = true;
+        settings.tts_engine = TtsEngine::Vosk;
+        assert_eq!(reply_settings(&settings, false).prompt, settings.prompt);
+        settings.tts_engine = TtsEngine::Silero;
+        settings.model = "another-model".into();
+        assert_eq!(reply_settings(&settings, false).prompt, settings.prompt);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn intonation_is_independent_of_stress_and_only_for_native_v56() {
+        use crate::settings::{Intonation, SileroVoice, TtsEngine};
+        let mut settings = Settings {
+            tts_engine: TtsEngine::Silero,
+            model: Settings::DEEPSEEK_FAST.into(),
+            silero_stress: false,
+            silero_voice: SileroVoice::Eugene,
+            ..Default::default()
+        };
+        assert!(!settings.use_silero_focus());
+        for style in [Intonation::Conversational, Intonation::Expressive] {
+            settings.silero_intonation = style;
+            assert!(settings.use_silero_focus());
+            let request = reply_settings(&settings, true);
+            assert!(request.prompt.contains("‹сегодня›"));
+            assert!(!request.prompt.contains("U+0301"));
+            assert!(
+                matches!(voice(&settings), Voice::Silero { intonation, .. } if intonation == style)
+            );
+        }
+        settings.silero_version = SileroVersion::V4;
+        assert!(!settings.use_silero_focus());
+        settings.silero_version = SileroVersion::V56;
+        settings.silero_voice = SileroVoice::Host;
+        assert!(voice(&settings) == Voice::HOST);
+        assert!(!settings.use_silero_focus());
+        settings.silero_voice = SileroVoice::Eugene;
+        settings.model = "other".into();
+        assert!(!settings.use_silero_focus());
+    }
+
+    #[test]
+    fn focus_is_invisible_across_delta_boundaries_and_retained_for_silero() {
+        let (mut state, pause) = provisional();
+        let mut tx = Tx::default();
+        let marked = "У двери ‹замо́к›.";
+        let early = state
+            .live
+            .as_mut()
+            .unwrap()
+            .confirm(Some(&pause), "Как дела?")
+            .unwrap();
+        state.promote_early(early);
+        for ch in marked.chars() {
+            state.handle(Event::Delta(42, ch.to_string()), &mut tx);
+            assert!(
+                !state
+                    .reply
+                    .as_ref()
+                    .unwrap()
+                    .display_text()
+                    .contains(['‹', '›', '\u{301}'])
+            );
+        }
+        state.handle(Event::Reply(42, Ok(marked.into())), &mut tx);
+        let message = &state.chat().messages[1];
+        assert_eq!(message.content, "У двери замок.");
+        assert_eq!(message.spoken.as_deref(), Some(marked));
+        assert_eq!(state.playback.as_ref().unwrap().queue, [marked]);
+        assert_eq!(
+            SpeechHints {
+                stress: false,
+                focus: true
+            }
+            .chat_text(marked),
+            "У двери замо́к."
+        );
+        assert_eq!(SpeechHints::default().chat_text(marked), marked);
+    }
+
+    #[test]
+    fn separate_streamed_stress_marks_reach_playback_and_replay_only() {
+        use crate::settings::SileroVoice;
+        let (mut state, pause) = provisional();
+        let mut tx = Tx::default();
+        let marked = "Я плачу́ за кофе, а пла́чу от счастья.";
+        let plain = "Я плачу за кофе, а плачу от счастья.";
+        state.handle(Event::Delta(42, "Я плачу".into()), &mut tx);
+        let early = state
+            .live
+            .as_mut()
+            .unwrap()
+            .confirm(Some(&pause), "Как дела?")
+            .unwrap();
+        state.promote_early(early);
+        for delta in ["\u{301}", " за кофе, а пла", "\u{301}чу от счастья."] {
+            state.handle(Event::Delta(42, delta.into()), &mut tx);
+            assert!(
+                !state
+                    .reply
+                    .as_ref()
+                    .unwrap()
+                    .display_text()
+                    .contains('\u{301}')
+            );
+        }
+        assert_eq!(state.reply.as_ref().unwrap().display_text(), plain);
+        state.handle(Event::Reply(42, Ok(marked.into())), &mut tx);
+        assert_eq!(state.playback.as_ref().unwrap().queue, [marked]);
+        let message = &state.chat().messages[1];
+        assert_eq!(message.content, plain);
+        for version in [SileroVersion::V4, SileroVersion::V56] {
+            let voice = Voice::Silero {
+                speaker: SileroVoice::Eugene,
+                version,
+                intonation: crate::settings::Intonation::Conversational,
+            };
+            assert_eq!(message.replay_text(voice), marked);
+        }
+        assert_eq!(message.replay_text(Voice::Vosk { speaker: 1 }), plain);
+        assert_eq!(
+            ChatMessage::new(Role::User, marked.into(), SpeechHints::default()).content,
+            marked
+        );
+    }
+
+    #[test]
+    fn early_requests_require_both_switches_and_the_fast_model() {
+        for (quick, early, model) in [
+            (true, false, Settings::DEEPSEEK_FAST),
+            (false, true, Settings::DEEPSEEK_FAST),
+            (true, true, "another-model"),
+        ] {
+            let (mut state, pause) = provisional();
+            let live = state.live.as_mut().unwrap();
+            live.discard_early();
+            live.tried_early = false;
+            state.settings.quick_replies = quick;
+            state.settings.early_replies = early;
+            state.settings.model = model.into();
+            state.start_early(1, pause, "Как дела?".into());
+            assert!(!state.live.as_ref().unwrap().tried_early);
+        }
+    }
+
+    #[test]
+    fn early_stream_is_private_until_confirmed_and_plays_once() {
+        for completed in [false, true] {
+            let (mut state, pause) = provisional();
+            let mut tx = Tx::default();
+            let answer = "Всё хорошо!";
+            state.handle(Event::Delta(42, "Всё ".into()), &mut tx);
+            if completed {
+                state.handle(Event::Reply(42, Ok(answer.into())), &mut tx);
+            }
+            assert!(state.playback.is_none() && state.reply.is_none());
+            assert!(state.chat().messages.is_empty());
+            let early = state
+                .live
+                .as_mut()
+                .unwrap()
+                .confirm(Some(&pause), "Как дела?")
+                .unwrap();
+            state.promote_early(early);
+            if !completed {
+                assert_eq!(state.reply.as_ref().unwrap().partial, "Всё ");
+                state.handle(Event::Delta(42, "хорошо!".into()), &mut tx);
+                state.handle(Event::Reply(42, Ok(answer.into())), &mut tx);
+            }
+            assert_eq!(state.chat().messages.len(), 2);
+            assert_eq!(state.chat().messages[1].content, answer);
+            assert_eq!(state.playback.as_ref().unwrap().queue, [answer]);
+        }
+    }
+
+    #[test]
+    fn resumed_speech_aborts_and_ignores_late_output() {
+        let (mut state, pause) = provisional();
+        let mut tx = Tx::default();
+        let task = state
+            .live
+            .as_ref()
+            .unwrap()
+            .early
+            .as_ref()
+            .unwrap()
+            .reply
+            .task
+            .abort_handle();
+        state.handle(Event::SpeechResumed(1), &mut tx);
+        state.handle(Event::Delta(42, "старый ответ".into()), &mut tx);
+        state.handle(Event::Reply(42, Ok("старый ответ".into())), &mut tx);
+        state.handle(
+            Event::EarlyTranscript(1, pause, "Как дела?".into()),
+            &mut tx,
+        );
+        assert!(state.live.as_ref().unwrap().early.is_none());
+        assert!(
+            state.chat().messages.is_empty() && state.playback.is_none() && state.reply.is_none()
+        );
+        state.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !task.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn failed_preview_never_publishes_partial_text_or_error() {
+        let (mut state, pause) = provisional();
+        let mut tx = Tx::default();
+        state.notice.clear();
+        state.handle(Event::Delta(42, "Начало".into()), &mut tx);
+        state.handle(Event::Reply(42, Err("Ошибка".into())), &mut tx);
+        assert!(
+            state
+                .live
+                .as_mut()
+                .unwrap()
+                .confirm(Some(&pause), "Как дела?")
+                .is_none()
+        );
+        assert!(state.notice.is_empty() && state.chat().messages.is_empty());
+        assert!(state.playback.is_none() && state.reply.is_none());
+    }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]

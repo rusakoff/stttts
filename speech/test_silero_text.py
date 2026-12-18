@@ -45,6 +45,21 @@ class SileroTextTests(unittest.TestCase):
         )
         self.assertEqual(spoken_text("Я вижу замок.", for_silero=True), "Я вижу замок.")
 
+    def test_silero_corrects_confident_readings_and_keeps_other_hints(self):
+        for text, expected in [
+            ("Я пла́чу за кофе, а потом плачу́ от счастья.", "Я плач+у за кофе, а потом пл+ачу от счастья."),
+            ("Плачу картой. Я плачу от горя.", "плач+у картой. Я пл+ачу от горя."),
+            ("На го́ре стоял старинный замо́к.", "На гор+е стоял старинный з+амок."),
+            ("Это зво́нит отец. Из 2 гру́пп.", "Это звон+ит отец. Из двух гр+упп."),
+            ("Мне до́роги эти места. Доро́ги пусты.", "Мне д+ороги эти места. Дор+оги пусты."),
+            ("Тут плачу́. Вот му́ка. Пойдём!", "Тут плач+у. Вот м+ука. Пойдём!"),
+            ("Я плачу. Это 2+2.", "Я плачу. Это два плюс два."),
+            ("Я пла́чу́. Всё́ хорошо.", "Я плачу. Всё хорошо."),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(spoken_text(text, for_silero=True), expected)
+        self.assertEqual(spoken_text("Я пла́чу за кофе.", for_local=True), "Я пл+ачу за кофе.")
+
     def test_legacy_russian_voice_keeps_its_normalizer(self):
         self.assertEqual(spoken_text("2 встречи, 1%. 2+2."), "два встречи, один процентов . два плюс два .")
 

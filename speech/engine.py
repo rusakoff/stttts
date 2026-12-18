@@ -34,9 +34,10 @@ GIGAAM_FILES = {
 VOSK_MODEL = "vosk-model-tts-ru-0.9-multi"
 VOSK_URL = f"https://alphacephei.com/vosk/models/{VOSK_MODEL}.zip"
 VOSK_FILES = ("model.onnx", "dictionary", "config.json", "bert/vocab.txt", "bert/model.onnx")
-SILERO_MODEL = "v5_6_ru.pt"
-SILERO_URL = f"https://models.silero.ai/models/tts/ru/{SILERO_MODEL}"
-SILERO_HASH = "04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e"
+SILERO_MODELS = {
+    "silero": ("v5_6_ru.pt", "04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e"),
+    "silero-v4": ("v4_ru.pt", "896ab96347d5bd781ab97959d4fd6885620e5aab52405d3445626eb7c1414b00"),
+}
 KOKORO_MODEL = "kokoro-multi-lang-v1_0"
 KOKORO_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/{KOKORO_MODEL}.tar.bz2"
 KOKORO_HASH = "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4"
@@ -76,6 +77,8 @@ def latin_as_russian(match):
 def spoken_text(text, *, for_silero=False, for_local=False):
     from num2words import num2words
 
+    if for_silero:
+        text = text.replace("‹", "").replace("›", "")
     text = "".join(
         "".join(part for part in unicodedata.normalize("NFKD", letter)
                 if not unicodedata.combining(part))
@@ -90,11 +93,11 @@ def spoken_text(text, *, for_silero=False, for_local=False):
         return " " + num2words(int(number), lang="ru") + " "
 
     if for_silero or for_local:
-        from silero_text import expand_numbers, preserve_stress
+        from silero_text import expand_numbers, preserve_stress, silero_hints
 
         text = expand_numbers(text)
         text = re.sub(r"\bOpenCode\b", "о́упен ко́уд", text, flags=re.IGNORECASE)
-        text = preserve_stress(text)
+        text = preserve_stress(silero_hints(text) if for_silero else text)
         if for_local:
             text = re.sub(r"\.{3,}", "…", text).replace("–", "—")
         allowed = r'[^а-яё+‐‑–—\-,.!?;:"\s…]'
@@ -178,25 +181,29 @@ def prepare(root):
     emit(stage="ready", percent=None)
 
 
-def prepare_silero(root):
+def prepare_silero(root, engine="silero"):
     __import__("torch")
     __import__("numpy")
     probe = spoken_text("Назначим 2 встречи.", for_silero=True)
+    name, digest = SILERO_MODELS[engine]
     directory = root / "silero"
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / SILERO_MODEL
+    target = directory / name
+
+    def check(path):
+        emit(stage="silero_check", percent=None)
+        silero_pcm(load_silero(path), probe, "eugene", engine)
+
     if target.is_file():
         with target.open("rb") as file:
-            if hashlib.file_digest(file, "sha256").hexdigest() == SILERO_HASH:
-                emit(stage="silero_check", percent=None)
-                silero_pcm(load_silero(target), probe, "xenia")
+            if hashlib.file_digest(file, "sha256").hexdigest() == digest:
+                check(target)
                 emit(stage="ready", percent=None)
                 return
     with tempfile.TemporaryDirectory(dir=directory, prefix="download-") as staging:
-        model = Path(staging) / SILERO_MODEL
-        download(SILERO_URL, model, "silero", SILERO_HASH)
-        emit(stage="silero_check", percent=None)
-        silero_pcm(load_silero(model), probe, "xenia")
+        model = Path(staging) / name
+        download(f"https://models.silero.ai/models/tts/ru/{name}", model, "silero", digest)
+        check(model)
         model.replace(target)
     emit(stage="ready", percent=None)
 
@@ -259,20 +266,47 @@ def load_silero(path):
     return model
 
 
-def silero_pcm(model, text, speaker):
+def silero_pcm(model, text, speaker, engine="silero"):
     import torch
 
-    with torch.inference_mode():
-        audio = model.apply_tts(
-            text=text,
+    # Only the v5 API supports contextual stress and ё for homographs.
+    extra = {} if engine == "silero-v4" else dict(put_stress_homo=True, put_yo_homo=True)
+
+    def render(phrase, **options):
+        return model.apply_tts(
+            text=phrase,
             speaker=speaker,
             sample_rate=SILERO_RATE,
             put_accent=True,
             put_yo=True,
-            put_stress_homo=True,
-            put_yo_homo=True,
+            **extra,
+            **options,
         ).numpy()
+
+    with torch.inference_mode():
+        if engine == "silero" and "*" in text:
+            try:
+                audio = render(text, intensity=2 if "**" in text else 3)
+            except (ValueError, AssertionError, RuntimeError, IndexError):
+                # If Silero cannot align focus to the accented tokens, keep
+                # speaking the original words, with no second chat request.
+                audio = render(text.replace("*", ""))
+        else:
+            audio = render(text)
     return resampled_pcm(audio, SILERO_RATE)
+
+
+def trim_silero_opening(pcm):
+    """Cut only low-level noise before speech. Keep 12 ms for soft consonants."""
+    import numpy as np
+
+    prefix = np.frombuffer(pcm, dtype="<i2")[:PCM_RATE // 5]
+    # A single early transient is a reason to keep the attack, not skip it.
+    active = np.flatnonzero((prefix > 40) | (prefix < -40))
+    if not active.size:
+        return pcm
+    start = max(0, int(active[0]) - round(PCM_RATE * 0.012))
+    return pcm[2 * start:]
 
 
 def resample(audio, sample_rate):
@@ -347,6 +381,7 @@ class Engine:
         self.recognizer = None
         self.synthesizer = None
         self.silero = None
+        self.silero_name = "silero"
         self.converter = None
         self.kokoro = None
         self.local_voice = None
@@ -400,9 +435,11 @@ class Engine:
             self.synthesizer = Synth(Model(model_path=self.models / VOSK_MODEL))
         return self.synthesizer
 
-    def silero_voice(self):
-        if self.silero is None:
-            self.silero = load_silero(self.models / "silero" / SILERO_MODEL)
+    def silero_voice(self, engine="silero"):
+        if self.silero is None or self.silero_name != engine:
+            name, _ = SILERO_MODELS[engine]
+            self.silero = load_silero(self.models / "silero" / name)
+            self.silero_name = engine
         return self.silero
 
     def kokoro_voice(self):
@@ -525,25 +562,28 @@ class Engine:
         elif engine == "kokoro":
             if self.kokoro is None:
                 kokoro_pcm(self.kokoro_voice(), "Hello!")
-        elif engine == "silero":
-            if speaker == "host" and self.converter is None:
-                self.stream_recording("Доброе утро!", lambda _: False, speaker)
-            elif self.silero is None:
-                silero_pcm(self.silero_voice(), spoken_text("Назначим 2 встречи.", for_silero=True), speaker)
+        elif engine in SILERO_MODELS:
+            cold = self.silero is None or self.silero_name != engine
+            if speaker == "host":
+                if self.converter is None or cold:
+                    self.stream_recording("Доброе утро!", lambda _: False, speaker)
+            elif cold:
+                probe = spoken_text("Назначим 2 встречи.", for_silero=True)
+                silero_pcm(self.silero_voice(engine), probe, speaker, engine)
         elif self.synthesizer is None:
             self.voice().synth_audio("Привет.", speaker_id=speaker)
         return ""
 
-    def synthesize(self, text, engine, speaker):
+    def synthesize(self, text, engine, speaker, *, opening=True, intonation="neutral"):
         local = engine in ("kokoro-ru", "qwen", "qwen-ru")
         normalized = text if engine == "kokoro" else spoken_text(
-            text, for_silero=engine == "silero", for_local=local,
+            text, for_silero=engine in SILERO_MODELS, for_local=local,
         )
         if engine == "qwen":
             from silero_text import acute_marks
 
             normalized = acute_marks(normalized)
-        chunks = textwrap.wrap(normalized, width=360, break_on_hyphens=engine != "silero")
+        chunks = textwrap.wrap(normalized, width=360, break_on_hyphens=engine not in SILERO_MODELS)
         if local:
             pcm = self.local_pcm(engine, speaker, chunks)
         elif engine == "kokoro":
@@ -551,9 +591,13 @@ class Engine:
             pcm = (kokoro_pcm(model, chunk) for chunk in chunks)
         elif engine == "silero" and speaker == "host":
             pcm = self.recording_pcm(chunks, speaker)
-        elif engine == "silero":
-            model = self.silero_voice()
-            pcm = (silero_pcm(model, chunk, speaker) for chunk in chunks)
+        elif engine in SILERO_MODELS:
+            model = self.silero_voice(engine)
+            if engine == "silero" and intonation != "neutral":
+                from silero_text import silero_focus
+
+                chunks = [silero_focus(chunk, text, intonation) for chunk in chunks]
+            pcm = (silero_pcm(model, chunk, speaker, engine) for chunk in chunks)
         elif engine == "vosk":
             model = self.voice()
             pcm = (model.synth_audio(chunk, speaker_id=speaker).astype("<i2", copy=False).tobytes()
@@ -565,7 +609,9 @@ class Engine:
             wav.setnchannels(1)
             wav.setsampwidth(2)
             wav.setframerate(PCM_RATE)
-            for samples in pcm:
+            for index, samples in enumerate(pcm):
+                if engine == "silero-v4" and opening and index == 0:
+                    samples = trim_silero_opening(samples)
                 wav.writeframesraw(samples)
         return base64.b64encode(output.getvalue()).decode("ascii")
 
@@ -593,6 +639,8 @@ class Engine:
                 elif request["operation"] == "synthesize":
                     emit(result=self.synthesize(
                         request["text"], request.get("engine", "vosk"), request.get("speaker"),
+                        opening=request.get("opening", True),
+                        intonation=request.get("intonation", "neutral"),
                     ))
                 else:
                     raise ValueError("Неизвестная команда голосового движка.")
@@ -627,6 +675,7 @@ def prepare_local(root, name):
 if __name__ == "__main__":
     command, path = sys.argv[1:]
     installers = {"prepare": prepare, "prepare-silero": prepare_silero,
+                  "prepare-silero-v4": lambda root: prepare_silero(root, "silero-v4"),
                   "prepare-openvoice": prepare_openvoice,
                   "prepare-kokoro": prepare_kokoro,
                   "prepare-kokoro-ru": lambda root: prepare_local(root, "kokoro-ru"),

@@ -541,6 +541,7 @@ fn process_audio(
             let score = vad.predict_i16(&pcm);
             match turns.push(pcm, score) {
                 Some(TurnEvent::Start) => events(LiveMicEvent::Start),
+                Some(TurnEvent::Resumed) => events(LiveMicEvent::Resumed),
                 Some(TurnEvent::End(samples)) => {
                     events(LiveMicEvent::Audio(pcm_wave(&samples)));
                 }

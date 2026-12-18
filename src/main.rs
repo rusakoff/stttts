@@ -31,9 +31,25 @@ fn main() {
                 };
                 s.open_settings(app::Section::Chat);
             }),
+            ("intonation", |s| {
+                s.example();
+                s.settings.tts_engine = settings::TtsEngine::Silero;
+                s.settings.silero_version = settings::SileroVersion::V56;
+                s.settings.silero_voice = settings::SileroVoice::Eugene;
+                s.settings.silero_intonation = settings::Intonation::Conversational;
+                s.open_settings(app::Section::Voice);
+            }),
+            ("silero-v4", |s| {
+                s.example();
+                s.settings.tts_engine = settings::TtsEngine::Silero;
+                s.settings.silero_version = settings::SileroVersion::V4;
+                s.settings.silero_voice = settings::SileroVoice::Eugene;
+                s.open_settings(app::Section::Voice);
+            }),
             ("host", |s| {
                 s.example();
                 s.settings.tts_engine = settings::TtsEngine::Silero;
+                s.settings.silero_version = settings::SileroVersion::V56;
                 s.settings.silero_voice = settings::SileroVoice::Host;
                 s.open_settings(app::Section::Voice);
             }),

@@ -55,6 +55,15 @@ pub enum QwenVoice {
     Dylan,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub enum SileroVersion {
+    #[default]
+    #[serde(rename = "5.6")]
+    V56,
+    #[serde(rename = "4.0")]
+    V4,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SileroVoice {
@@ -67,15 +76,28 @@ pub enum SileroVoice {
     Eugene,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Intonation {
+    #[default]
+    Neutral,
+    Conversational,
+    Expressive,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub model: String,
     pub quick_replies: bool,
+    pub early_replies: bool,
     pub topic: String,
     pub prompt: String,
     pub voice: u8,
     pub tts_engine: TtsEngine,
+    pub silero_version: SileroVersion,
+    pub silero_stress: bool,
+    pub silero_intonation: Intonation,
     pub silero_voice: SileroVoice,
     pub kokoro_ru_voice: KokoroRuVoice,
     pub qwen_voice: QwenVoice,
@@ -85,6 +107,26 @@ pub struct Settings {
 
 impl Settings {
     pub const DEEPSEEK_FAST: &str = "deepseek-v4.1-flash-fast";
+
+    pub fn use_silero_stress(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.silero_stress
+            && self.tts_engine == TtsEngine::Silero
+            && self.model.starts_with("deepseek-")
+    }
+
+    pub fn supports_intonation(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.tts_engine == TtsEngine::Silero
+            && self.silero_version == SileroVersion::V56
+            && self.silero_voice != SileroVoice::Host
+    }
+
+    pub fn use_silero_focus(&self) -> bool {
+        self.supports_intonation()
+            && self.silero_intonation != Intonation::Neutral
+            && self.model.starts_with("deepseek-")
+    }
 
     pub fn fast_chat(&self) -> bool {
         self.quick_replies && self.model == Self::DEEPSEEK_FAST
@@ -96,10 +138,14 @@ impl Default for Settings {
         Self {
             model: "deepseek-v4.1-flash".into(),
             quick_replies: true,
+            early_replies: false,
             topic: String::new(),
             prompt: "Ты голосовой собеседник. Отвечай по-русски, кратко и естественно. Формулируй ответ так, чтобы его было удобно слушать.".into(),
             voice: 2,
             tts_engine: TtsEngine::default(),
+            silero_version: SileroVersion::default(),
+            silero_stress: true,
+            silero_intonation: Intonation::default(),
             silero_voice: SileroVoice::Xenia,
             kokoro_ru_voice: KokoroRuVoice::default(),
             qwen_voice: QwenVoice::default(),
@@ -336,10 +382,14 @@ mod tests {
         .unwrap();
         let mut settings = store.load().unwrap();
         assert!(settings.quick_replies);
+        assert!(!settings.early_replies);
+        settings.early_replies = true;
         settings.quick_replies = false;
         store.save(settings).unwrap();
         let saved = store.load().unwrap();
         assert!(!saved.quick_replies);
+        assert!(saved.early_replies);
+        assert!(!saved.fast_chat());
         assert_eq!(saved.model, Settings::DEEPSEEK_FAST);
     }
 
@@ -402,11 +452,20 @@ mod tests {
         let mut settings = store.load().unwrap();
         assert!(matches!(settings.silero_voice, SileroVoice::Xenia));
         settings.tts_engine = TtsEngine::Silero;
+        assert_eq!(settings.silero_version, SileroVersion::V56);
+        assert!(settings.silero_stress);
+        assert_eq!(settings.silero_intonation, Intonation::Neutral);
+        settings.silero_intonation = Intonation::Conversational;
+        settings.silero_stress = false;
+        settings.silero_version = SileroVersion::V4;
         settings.silero_voice = SileroVoice::Eugene;
         store.save(settings).unwrap();
 
         let mut settings = store.load().unwrap();
         assert!(matches!(settings.tts_engine, TtsEngine::Silero));
+        assert_eq!(settings.silero_version, SileroVersion::V4);
+        assert!(!settings.silero_stress);
+        assert_eq!(settings.silero_intonation, Intonation::Conversational);
         assert!(matches!(settings.silero_voice, SileroVoice::Eugene));
         assert_eq!(settings.voice, 4);
         assert!(!settings.auto_speak);
@@ -416,6 +475,9 @@ mod tests {
         store.save(settings).unwrap();
         let settings = store.load().unwrap();
         assert!(matches!(settings.tts_engine, TtsEngine::Vosk));
+        assert_eq!(settings.silero_version, SileroVersion::V4);
+        assert!(!settings.silero_stress);
+        assert_eq!(settings.silero_intonation, Intonation::Conversational);
         assert!(matches!(settings.silero_voice, SileroVoice::Eugene));
     }
 }

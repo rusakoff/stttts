@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
@@ -13,6 +14,32 @@ static NON_LATIN_LETTER: LazyLock<Regex> =
 static FIRST_PAUSE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?:[!?]+|[.,;:—])[»”"]?(?:\s+|$)"#).unwrap());
 
+static RUSSIAN_STRESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)([аеёиоуыэюя])\x{301}+").unwrap());
+
+#[derive(Clone, Copy, Default)]
+pub struct SpeechHints {
+    pub stress: bool,
+    pub focus: bool,
+}
+
+impl SpeechHints {
+    // The opening delimiter can arrive a few tokens before its closing pair.
+    // Hide it immediately, but retain the raw stream for speech and replay.
+    pub fn chat_text(self, text: &str) -> Cow<'_, str> {
+        let plain = if self.stress && text.contains('\u{301}') {
+            RUSSIAN_STRESS.replace_all(text, "$1")
+        } else {
+            Cow::Borrowed(text)
+        };
+        if self.focus && plain.contains(['‹', '›']) {
+            Cow::Owned(plain.replace(['‹', '›'], ""))
+        } else {
+            plain
+        }
+    }
+}
+
 fn first_phrase_end(text: &str, allow_clause: bool) -> Option<usize> {
     for boundary in FIRST_PAUSE.find_iter(text) {
         let prefix = text[..boundary.start()].trim();
@@ -26,6 +53,11 @@ fn first_phrase_end(text: &str, allow_clause: bool) -> Option<usize> {
         let complete = match pause.as_bytes()[0] {
             b'!' | b'?' => last.chars().any(char::is_alphanumeric),
             b'.' => {
+                let last = SpeechHints {
+                    stress: true,
+                    focus: true,
+                }
+                .chat_text(last);
                 has_separator
                     && last.chars().count() >= 4
                     && last.chars().all(char::is_alphabetic)
@@ -199,6 +231,24 @@ impl Sentences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stress_keeps_punctuation_and_fast_sentence_boundaries() {
+        let mut sentences = Sentences::conversational();
+        assert!(sentences.push("Вижу за", false).is_empty());
+        assert_eq!(sentences.push("́мок. и", false), ["Вижу за́мок."]);
+        assert_eq!(sentences.push(" дверь.", true), ["и дверь."]);
+        let marked = "Всё, 2+2, C++, café, А́тлас и бельё.";
+        assert_eq!(
+            SpeechHints {
+                stress: true,
+                focus: false
+            }
+            .chat_text(marked),
+            "Всё, 2+2, C++, café, Атлас и бельё."
+        );
+        assert_eq!(SpeechHints::default().chat_text(marked), marked);
+    }
+
     #[test]
     fn qwen_reads_neighbouring_sentences_together_even_when_streamed() {
         let mut sentences = Sentences::default();

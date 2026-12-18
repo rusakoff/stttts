@@ -9,8 +9,11 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::go::{self, Message, Model, Usage};
+use crate::live_voice::PauseHint;
 use crate::microphone::{LiveMicEvent, Microphone};
-use crate::settings::{KeySource, QWEN_SUPPORTED, Settings, Store, TtsEngine};
+use crate::settings::{
+    KeySource, QWEN_SUPPORTED, Settings, SileroVersion, SileroVoice, Store, TtsEngine,
+};
 use crate::speech::{Progress, Speech, Voice};
 #[cfg(target_os = "macos")]
 use crate::voice_io::VoiceIo;
@@ -20,7 +23,7 @@ pub type ResultOf<T> = Result<T, String>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Install {
     Base,
-    Silero,
+    Silero(SileroVersion),
     OpenVoice,
     Kokoro,
     KokoroRu,
@@ -47,7 +50,9 @@ pub enum Event {
     LiveStarted(u32, ResultOf<()>),
     LiveStopped(u32, ResultOf<()>),
     Recognizing(u32),
-    Transcript(u32, ResultOf<String>),
+    EarlyTranscript(u32, PauseHint, String),
+    Transcript(u32, ResultOf<Transcript>),
+    SpeechResumed(u32),
     SpeechStart(u32),
     #[cfg(target_os = "macos")]
     SystemEchoCancellation(u32, bool),
@@ -91,28 +96,39 @@ impl Events {
 }
 
 enum RecognitionJob {
-    Preview(Vec<u8>, Option<crate::live_voice::PauseHint>),
+    Preview(Vec<u8>, Option<PauseHint>),
     Final(Vec<u8>),
+}
+
+pub struct Transcript {
+    pub text: String,
+    pub pause: Option<PauseHint>,
 }
 
 #[derive(Default)]
 struct TurnRecognition {
-    preview: Option<(Vec<u8>, String)>,
+    preview: Option<(Vec<u8>, Transcript)>,
 }
 
 impl TurnRecognition {
+    fn candidate(&self) -> Option<(&PauseHint, &str)> {
+        let (_, transcript) = self.preview.as_ref()?;
+        let pause = transcript.pause.as_ref()?;
+        pause.ready().then_some((pause, transcript.text.as_str()))
+    }
+
     fn run(
         &mut self,
         job: RecognitionJob,
         transcribe: impl FnOnce(Vec<u8>) -> ResultOf<String>,
-    ) -> Option<ResultOf<String>> {
+    ) -> Option<ResultOf<Transcript>> {
         match job {
             RecognitionJob::Preview(wav, hint) => {
                 self.preview = transcribe(wav.clone()).ok().map(|text| {
-                    if let Some(hint) = hint {
+                    if let Some(hint) = &hint {
                         hint.recognized(&text);
                     }
-                    (wav, text)
+                    (wav, Transcript { text, pause: hint })
                 });
                 None
             }
@@ -122,7 +138,7 @@ impl TurnRecognition {
                         return Some(Ok(text));
                     }
                 }
-                Some(transcribe(wav))
+                Some(transcribe(wav).map(|text| Transcript { text, pause: None }))
             }
         }
     }
@@ -223,7 +239,7 @@ impl Engine {
         };
         match kind {
             Install::Base => self.speech.setup(progress),
-            Install::Silero => self.speech.setup_silero(progress),
+            Install::Silero(version) => self.speech.setup_silero(version, progress),
             Install::OpenVoice => self.speech.setup_openvoice(progress),
             Install::Kokoro => self.speech.setup_kokoro(progress),
             Install::KokoroRu => self.speech.setup_kokoro_ru(progress),
@@ -248,6 +264,7 @@ impl Engine {
             use std::sync::atomic::Ordering;
             let event = match event {
                 LiveMicEvent::Start => Event::SpeechStart(id),
+                LiveMicEvent::Resumed => Event::SpeechResumed(id),
                 LiveMicEvent::Preview(wav, hint) => {
                     if !busy.swap(true, Ordering::AcqRel)
                         && audio
@@ -296,6 +313,11 @@ impl Engine {
                     }
                     let Some(text) = turn.run(job, |wav| engine.speech.transcribe(wav)) else {
                         preview_busy.store(false, Ordering::Release);
+                        if alive.load(Ordering::Acquire)
+                            && let Some((pause, text)) = turn.candidate()
+                        {
+                            events.send(Event::EarlyTranscript(id, pause.clone(), text.to_owned()));
+                        }
                         continue;
                     };
                     if !alive.load(Ordering::Acquire) || !events.send(Event::Transcript(id, text)) {
@@ -324,8 +346,13 @@ impl Engine {
 
 pub fn voice(settings: &Settings) -> Voice {
     match settings.tts_engine {
-        TtsEngine::Silero if cfg!(target_os = "macos") => Voice::Silero {
-            speaker: settings.silero_voice,
+        TtsEngine::Silero if cfg!(target_os = "macos") => match settings.silero_voice {
+            SileroVoice::Host => Voice::HOST,
+            speaker => Voice::Silero {
+                speaker,
+                version: settings.silero_version,
+                intonation: settings.silero_intonation,
+            },
         },
         TtsEngine::KokoroRu => Voice::KokoroRu {
             speaker: settings.kokoro_ru_voice,
@@ -345,6 +372,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_identical_audio_confirms_a_pending_request_even_if_text_matches() {
+        for same in [true, false] {
+            let mut turn = TurnRecognition::default();
+            let hint = PauseHint::new();
+            let transcribe = |_| Ok("Как дела?".to_owned());
+            turn.run(
+                RecognitionJob::Preview(vec![1], Some(hint.clone())),
+                transcribe,
+            );
+            assert!(hint.ready());
+            let final_audio = if same { vec![1] } else { vec![1, 2] };
+            let result = turn
+                .run(RecognitionJob::Final(final_audio), transcribe)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.pause.is_some_and(|p| p.same_pause(&hint)), same);
+        }
+    }
+
+    #[test]
     fn recognition_only_publishes_final_audio_and_retries_failed_previews() {
         let mut turn = TurnRecognition::default();
         for (sample, result, expected) in [
@@ -360,7 +407,7 @@ mod tests {
                 RecognitionJob::Final(vec![1, 2]),
                 |_| Ok("полностью".into()),
             );
-            assert_eq!(text.unwrap().unwrap(), expected);
+            assert_eq!(text.unwrap().unwrap().text, expected);
             assert!(turn.preview.is_none());
         }
     }

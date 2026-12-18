@@ -9,7 +9,8 @@ use crate::app::{Editor, LivePhase, Recording, Section, State};
 use crate::engine::{Install, voice};
 use crate::go::Role;
 use crate::settings::{
-    KeySource, KokoroRuVoice, QWEN_SUPPORTED, QwenVoice, Settings, SileroVoice, TtsEngine,
+    Intonation, KeySource, KokoroRuVoice, QWEN_SUPPORTED, QwenVoice, Settings, SileroVersion,
+    SileroVoice, TtsEngine,
 };
 
 #[derive(Clone, Copy)]
@@ -248,10 +249,11 @@ fn conversation(s: &State, p: Palette) -> El {
             &format!("message-{i}"),
             message.role,
             &message.content,
-            false,
+            Some(message.replay_text(voice(&s.settings))),
         ));
     }
     if let Some(reply) = &s.reply {
+        let display = reply.display_text();
         messages = messages
             .child(message_row(
                 s,
@@ -259,19 +261,19 @@ fn conversation(s: &State, p: Palette) -> El {
                 "pending-user",
                 Role::User,
                 &reply.content,
-                true,
+                None,
             ))
             .child(message_row(
                 s,
                 p,
                 "pending-assistant",
                 Role::Assistant,
-                if reply.partial.trim().is_empty() {
+                if display.trim().is_empty() {
                     "Модель готовит ответ…"
                 } else {
-                    &reply.partial
+                    &display
                 },
-                true,
+                None,
             ));
     }
     let empty = s.chat().messages.is_empty() && s.reply.is_none();
@@ -450,7 +452,14 @@ fn conversation(s: &State, p: Palette) -> El {
         .child(composer)
 }
 
-fn message_row(s: &State, p: Palette, key: &str, role: Role, content: &str, pending: bool) -> El {
+fn message_row(
+    s: &State,
+    p: Palette,
+    key: &str,
+    role: Role,
+    content: &str,
+    replay: Option<&str>,
+) -> El {
     if role == Role::User {
         return row().key(key).w_full().justify_end().child(
             col()
@@ -464,12 +473,17 @@ fn message_row(s: &State, p: Palette, key: &str, role: Role, content: &str, pend
         );
     }
     let mut message = col().key(key).w_full().gap(5.0).label("Эфир").child(
-        label(content, 15.0, 400.0, if pending { p.muted } else { p.ink })
-            .w_full()
-            .wrap(),
+        label(
+            content,
+            15.0,
+            400.0,
+            if replay.is_none() { p.muted } else { p.ink },
+        )
+        .w_full()
+        .wrap(),
     );
-    if !pending && (s.current_voice_ready() || s.kokoro_ready) {
-        let content = content.to_owned();
+    if let Some(spoken) = replay.filter(|_| s.current_voice_ready() || s.kokoro_ready) {
+        let content = spoken.to_owned();
         message = message.child(row().child(button(
             p,
             format!("play-{key}"),
@@ -731,6 +745,25 @@ fn chat_settings(s: &State, editor: &Editor, p: Palette) -> El {
                     .shrink(),
                 ),
         );
+        if editor.values.quick_replies {
+            form = form.child(
+                col().w_full().gap(5.0)
+                    .child(row().child(button(
+                        p, "early-replies",
+                        if editor.values.early_replies { "Ранний старт включён" } else { "Ранний старт выключен" },
+                        true, editor.values.early_replies,
+                        |s, _| {
+                            if let Some(editor) = &mut s.editor {
+                                editor.values.early_replies = !editor.values.early_replies;
+                            }
+                        },
+                    )))
+                    .child(label(
+                        "В живом разговоре текст уходит в DeepSeek во время паузы. Если вы продолжите, запрос отменится, но может засчитаться в лимит Go.",
+                        12.0, 450.0, p.muted,
+                    ).wrap()),
+            );
+        }
     }
     form.child(input(
         p,
@@ -920,7 +953,17 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
                 ProfileId::Recording => Some(SileroVoice::Host),
                 ProfileId::Custom(_) => None,
             };
-            if let Some(speaker) = original.filter(|_| s.silero_ready) {
+            let version = if id != ProfileId::Recording
+                && s.silero_v4_ready
+                && (!s.silero_ready || e.values.silero_version == SileroVersion::V4)
+            {
+                SileroVersion::V4
+            } else {
+                SileroVersion::V56
+            };
+            if let Some(speaker) =
+                original.filter(|_| s.silero_ready || version == SileroVersion::V4)
+            {
                 item = item.child(button(
                     p,
                     format!("original-{key}"),
@@ -931,6 +974,7 @@ fn profile_library(s: &State, e: &Editor, p: Palette) -> El {
                         s.stop_playback();
                         if let Some(e) = &mut s.editor {
                             e.values.tts_engine = TtsEngine::Silero;
+                            e.values.silero_version = version;
                             e.values.silero_voice = speaker;
                             e.values.qwen_ru_profile = id;
                         }
@@ -975,7 +1019,7 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
     let mut engines = row().w_full().flex_wrap().gap(8.0);
     for (choice, title) in [
         (TtsEngine::Vosk, "Vosk TTS"),
-        (TtsEngine::Silero, "Silero TTS v5.6"),
+        (TtsEngine::Silero, "Silero TTS"),
         (TtsEngine::KokoroRu, "Kokoro RU"),
         (TtsEngine::Qwen, "Qwen3-TTS"),
         (TtsEngine::QwenRu, "Qwen RU"),
@@ -1006,7 +1050,8 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
     let speakers = match editor.values.tts_engine {
         TtsEngine::Silero => {
             let has_host = s.profiles.iter().any(|p| p.id == ProfileId::Recording);
-            let host = has_host.then_some((SileroVoice::Host, "Ведущий"));
+            let host = (has_host && editor.values.silero_version == SileroVersion::V56)
+                .then_some((SileroVoice::Host, "Ведущий"));
             let choices = host.into_iter().chain([
                 (SileroVoice::Xenia, "Xenia"),
                 (SileroVoice::Kseniya, "Kseniya"),
@@ -1081,6 +1126,11 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
         ),
     };
     let selected = voice(&editor.values);
+    let sample = if editor.values.supports_intonation() {
+        "Ты помнишь тот дом у моря? Мы приехали туда не летом, а ‹осенью›."
+    } else {
+        VOICE_SAMPLE
+    };
     let library = editor.values.tts_engine == TtsEngine::QwenRu;
     let mut preview = row().w_full().flex_wrap().gap(8.0);
     if !library {
@@ -1098,12 +1148,12 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
                 if s.playing() {
                     s.stop_playback();
                 } else {
-                    s.replay(VOICE_SAMPLE, selected);
+                    s.replay(sample, selected);
                 }
             },
         ));
     }
-    let preview = preview.child(button(
+    preview = preview.child(button(
         p,
         "auto-speak",
         "Автоматическая озвучка",
@@ -1115,16 +1165,46 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
             }
         },
     ));
+    if editor.values.tts_engine == TtsEngine::Silero
+        && editor
+            .model
+            .text
+            .trim()
+            .trim_start_matches("opencode-go/")
+            .starts_with("deepseek-")
+    {
+        preview = preview.child(button(
+            p,
+            "silero-stress",
+            "Ударения DeepSeek",
+            true,
+            editor.values.silero_stress,
+            |s, _| {
+                if let Some(editor) = &mut s.editor {
+                    editor.values.silero_stress = !editor.values.silero_stress;
+                }
+            },
+        ));
+    }
     let mut install = col().w_full().gap(7.0);
     for (kind, title, ready) in [
         (Install::Base, "GigaAM RU и Vosk TTS", s.base_ready),
-        (Install::Silero, "Silero TTS v5.6", s.silero_ready),
+        (
+            Install::Silero(SileroVersion::V56),
+            "Silero TTS 5.6",
+            s.silero_ready,
+        ),
+        (
+            Install::Silero(SileroVersion::V4),
+            "Silero TTS 4.0",
+            s.silero_v4_ready,
+        ),
         (Install::KokoroRu, "Kokoro RU · 3 голоса", s.kokoro_ru_ready),
         (Install::Qwen, "Qwen3-TTS · 0.6B · MLX", s.qwen_ready),
         (Install::QwenRu, "Qwen RU · 1.7B · MLX", s.qwen_ru_ready),
         (Install::Kokoro, "Kokoro · английский", s.kokoro_ready),
     ] {
-        if (kind == Install::Silero && !cfg!(target_os = "macos"))
+        if (matches!(kind, Install::Silero(_)) && !cfg!(target_os = "macos"))
             || (kind == Install::Qwen && !QWEN_SUPPORTED)
             || (kind == Install::QwenRu && !QWEN_SUPPORTED)
         {
@@ -1172,11 +1252,41 @@ fn voice_settings(s: &State, editor: &Editor, p: Palette) -> El {
         .gap(14.0)
         .child(label("Модель для русского", 13.0, 550.0, p.ink))
         .child(engines);
+    if editor.values.tts_engine == TtsEngine::Silero {
+        panel = panel.child(speaker_choices(
+            p,
+            editor.values.silero_version,
+            [
+                (SileroVersion::V56, "Silero 5.6"),
+                (SileroVersion::V4, "Silero 4.0"),
+            ],
+            |e, version| {
+                e.values.silero_version = version;
+                if version == SileroVersion::V4 && e.values.silero_voice == SileroVoice::Host {
+                    e.values.silero_voice = SileroVoice::Eugene;
+                }
+            },
+        ));
+    }
     if !library {
         panel = panel.child(label("Голос", 13.0, 550.0, p.ink));
     }
+    panel = panel.child(speakers);
+    if editor.values.supports_intonation() {
+        panel = panel
+            .child(label("Интонация", 13.0, 550.0, p.ink))
+            .child(speaker_choices(
+                p,
+                editor.values.silero_intonation,
+                [
+                    (Intonation::Neutral, "Обычная"),
+                    (Intonation::Conversational, "Разговорная"),
+                    (Intonation::Expressive, "Выразительная"),
+                ],
+                |e, style| e.values.silero_intonation = style,
+            ));
+    }
     panel
-        .child(speakers)
         .child(preview)
         .child(line(p))
         .child(label("Локальные модели", 14.0, 600.0, p.ink))

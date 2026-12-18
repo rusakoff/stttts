@@ -34,6 +34,7 @@ struct LiveGate {
 
 pub enum LiveMicEvent {
     Start,
+    Resumed,
     Preview(Vec<u8>, crate::live_voice::PauseHint),
     Audio(Vec<u8>),
     Error(String),
@@ -280,6 +281,7 @@ fn listen_live(
                 Some(TurnEvent::Start) => {
                     events(LiveMicEvent::Start);
                 }
+                Some(TurnEvent::Resumed) => events(LiveMicEvent::Resumed),
                 Some(TurnEvent::End(samples)) => {
                     events(LiveMicEvent::Audio(pcm_wave(&samples)));
                 }

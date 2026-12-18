@@ -70,6 +70,28 @@ MAP_CONTEXT = re.compile(r"\b(?:школьник[а-яё]*|географ[а-я�
 FABRIC_CONTEXT = re.compile(r"\b(?:портн[а-яё]*|ткан[а-яё]*|плать[а-яё]*|ш[её]лк[а-яё]*|подкладк[а-яё]*)\b", re.IGNORECASE)
 
 
+# Keep the model's reading unless the local context is unambiguous. Match
+# immediate neighbours so two uses of the same word can differ in one clause.
+SILERO_CUES = {
+    "плачу": (
+        (r"^плачу (?:за|по счёту|по счету|картой|наличными|налоги|аренду|кредит)\b", "плач+у"),
+        (r"^плачу (?:навзрыд|от (?:радости|счастья|горя|боли|обиды))\b", "пл+ачу"),
+    ),
+    "горе": ((r"^на горе (?:сто[яи]|возвыша|раст|леж|был|располож)", "гор+е"),),
+    "замок": ((r"^(?:старинный|рыцарский|королевский|средневековый) замок\b", "з+амок"),),
+    "замки": ((r"^(?:висели|навесные|дверные|тяжёлые|тяжелые) замки\b", "замк+и"),),
+    "мука": (
+        (r"^(?:пшеничная|ржаная|цельнозерновая|кукурузная) мука\b", "мук+а"),
+        (r"^(?:сплошная|сущая|настоящая|невыносимая) мука\b", "м+ука"),
+    ),
+    "белки": (
+        (r"^белки (?:и жиры|нужны мышцам|расщепляются|состоят из аминокислот)\b", "белк+и"),
+        (r"^белки (?:прыгают|грызут|запасают|скачут)\b", "б+елки"),
+    ),
+    "уже": ((r"^(?:стала|стало|стали|стал) уже(?:[.!?,…]|$)", "+уже"),),
+}
+
+
 @cache
 def morphology():
     return MorphAnalyzer()
@@ -180,9 +202,9 @@ def clock_words(text, case):
 
 def expand_numbers(text):
     def replace(match):
-        prefix = PREPOSITION.search(text[:match.start()])
+        prefix = PREPOSITION.search(text[:match.start()].replace("\u0301", ""))
         preposition = prefix[1].lower() if prefix else ""
-        context = FOLLOWING_WORDS.match(text, match.end())
+        context = FOLLOWING_WORDS.match(text[match.end():].replace("\u0301", ""))
         following = tuple(word.lower() for word in context.groups() if word) if context else ()
         unit = following[0] if following else ""
         nouns = following_nouns(following)
@@ -232,6 +254,73 @@ def expand_numbers(text):
         return f" {prefix}{spoken} "
 
     return NUMBER.sub(replace, text)
+
+
+# DeepSeek only suggests a word. Never pass formatting or SSML from a reply
+# through to the model. Rebuild the focus mark after number and stress expansion.
+FOCUS_WORD = re.compile(r"(?<![\w-])‹([а-яё\u0301]+)›(?![\w-])", re.IGNORECASE)
+FOCUS_CUES = (
+    re.compile(r"\bне\s+[а-яё]+,\s+а\s+(?!(?:потом|затем|когда|если|это|его|она)\b)([а-яё]{3,})\b"),
+    re.compile(r"\b(вдруг|внезапно|наконец|неужели|действительно|совсем|особенно|именно)\b"),
+    re.compile(r"\b(?:ты|вы)\s+(?:бы\s+)?(тоже|слышишь|слышите|помнишь|помните)\b[^.!?]*\?"),
+)
+
+
+def silero_focus(text, source, intonation):
+    """Add at most one gentle focus or stronger emphasis per passage."""
+    if intonation not in ("conversational", "expressive"):
+        return text
+    plain = text.lower().replace("+", "")
+    candidates = [word.lower().replace("\u0301", "") for word in FOCUS_WORD.findall(source)]
+    if not candidates and "‹" not in source:
+        for cue in FOCUS_CUES:
+            if match := cue.search(plain):
+                candidates.append(match[1])
+                break
+    if not candidates:
+        return text
+
+    # Silero locates words by spelling. Repeated words could shift emphasis
+    # to the wrong occurrence. Keep their original reading instead.
+    words = list(MARKED_WORD.finditer(text))
+    for candidate in candidates:
+        if len(candidate) < 3 or not any(c in VOWELS for c in candidate):
+            continue
+        hits = [m for m in words if m[0].lower().replace("+", "") == candidate]
+        if len(hits) != 1:
+            continue
+        hit = hits[0]
+        before, after = text[:hit.start()], text[hit.end():]
+        hyphens = ("-", "‐", "‑")
+        if before.endswith(hyphens) or after.startswith(hyphens):
+            continue
+        star = "*" if intonation == "conversational" else "**"
+        return before + star + hit[0] + star + after
+    return text
+
+
+def silero_hints(text):
+    """Correct generated accents on the speech path only. Explicit + marks win."""
+    def correct(match):
+        raw = match[0]
+        if "+" in raw:
+            return raw
+        word = raw.replace("\u0301", "").lower()
+        if word in STRESS_OVERRIDES:
+            return STRESS_OVERRIDES[word]
+        if word in SILERO_CUES:
+            left = text[:match.start()].replace("\u0301", "").lower().split()
+            right = text[match.end():].replace("\u0301", "").lower()
+            phrase = word + right
+            pair = left[-1] + " " + phrase if left else phrase
+            for pattern, marked in SILERO_CUES[word]:
+                if re.match(pattern, phrase) or re.match(pattern, pair):
+                    return marked
+        if raw.count("\u0301") > 1 or "ё" in word:
+            return raw.replace("\u0301", "")
+        return raw
+
+    return re.sub(r"[а-яё+\u0301]+", correct, text, flags=re.IGNORECASE)
 
 
 def preserve_stress(text):
