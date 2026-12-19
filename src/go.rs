@@ -1,8 +1,7 @@
-use crate::settings::Settings;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use reqwest::{Client, Method, Response, StatusCode};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use reqwest::{Client, Response, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const GO: &str = "https://opencode.ai/inference/go";
@@ -18,19 +17,6 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Model {
-    pub id: String,
-    pub name: String,
-    #[serde(rename = "type", skip_serializing)]
-    kind: String,
-}
-
-#[derive(Deserialize)]
-struct Models {
-    data: Vec<Model>,
 }
 
 #[derive(Deserialize)]
@@ -63,36 +49,6 @@ struct DeltaChoice {
     finish_reason: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct Usage {
-    pub usage: GoUsage,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct GoUsage {
-    pub rolling: Meter,
-    pub weekly: Meter,
-    pub monthly: Meter,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Meter {
-    pub percent: u32,
-}
-
-pub async fn models(client: &Client) -> Result<Vec<Model>, String> {
-    let list: Models = request(client, Method::GET, "/v1/models", None, None, None).await?;
-    Ok(list
-        .data
-        .into_iter()
-        .filter(|model| model.kind == "chat")
-        .collect())
-}
-
-pub async fn check(client: &Client, key: &str) -> Result<Usage, String> {
-    request(client, Method::GET, "/v1/usage", Some(key), None, None).await
-}
-
 /// Use the same connection pool as chat, without credentials or a generation.
 pub async fn preconnect(client: &Client) {
     let _ = client
@@ -102,31 +58,26 @@ pub async fn preconnect(client: &Client) {
         .await;
 }
 
-fn reply_body(settings: &Settings, messages: Vec<Message>) -> Value {
-    let system = if settings.topic.is_empty() {
-        settings.prompt.clone()
-    } else {
-        format!("{}\n\nТема разговора: {}", settings.prompt, settings.topic)
-    };
-    let mut history = vec![json!({"role": "system", "content": system})];
+fn reply_body(system_prompt: &str, messages: Vec<Message>) -> Value {
+    let mut history = Vec::new();
+    if !system_prompt.is_empty() {
+        history.push(json!({"role": "system", "content": system_prompt}));
+    }
     history.extend(messages.into_iter().map(|message| json!(message)));
-    let mut body = json!({
-        "model": settings.model,
+    json!({
+        "model": "deepseek-v4.1-flash-fast",
         "messages": history,
         "max_tokens": 4096,
-        "stream": true
-    });
-    if settings.fast_chat() {
-        body["thinking"] = json!({"type": "disabled"});
-    }
-    body
+        "stream": true,
+        "thinking": {"type": "disabled"}
+    })
 }
 
 pub async fn reply(
     client: &Client,
     key: &str,
     session: uuid::Uuid,
-    settings: &Settings,
+    system_prompt: &str,
     messages: Vec<Message>,
     mut on_text: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<String, String> {
@@ -141,16 +92,8 @@ pub async fn reply(
     {
         return Err("Не удалось отправить историю разговора. Начните новый разговор.".into());
     }
-    let body = reply_body(settings, messages);
-    let response = request_response(
-        client,
-        Method::POST,
-        "/openai/v1/chat/completions",
-        Some(key),
-        Some(session),
-        Some(body),
-    )
-    .await?;
+    let body = reply_body(system_prompt, messages);
+    let response = request_response(client, key, session, &body).await?;
 
     let mut text = String::new();
     if response
@@ -187,7 +130,7 @@ pub async fn reply(
                 let detail = error
                     .get("message")
                     .and_then(Value::as_str)
-                    .map(|message| safe_detail(message, Some(key)))
+                    .map(|message| safe_detail(message, key))
                     .unwrap_or_default();
                 return Err(format!("OpenCode Go прервал генерацию. {detail}")
                     .trim_end()
@@ -208,9 +151,7 @@ pub async fn reply(
         }
     }
     if text.trim().is_empty() {
-        return Err(
-            "Модель вернула пустой ответ. Попробуйте ещё раз или выберите другую модель.".into(),
-        );
+        return Err("Модель вернула пустой ответ. Попробуйте ещё раз.".into());
     }
     Ok(text)
 }
@@ -223,46 +164,27 @@ fn incomplete_response() -> String {
     "Поток OpenCode Go прервался до конца ответа.".into()
 }
 
-async fn request<T: DeserializeOwned>(
-    client: &Client,
-    method: Method,
-    route: &str,
-    key: Option<&str>,
-    session: Option<uuid::Uuid>,
-    body: Option<Value>,
-) -> Result<T, String> {
-    request_response(client, method, route, key, session, body)
-        .await?
-        .json()
-        .await
-        .map_err(|_| invalid_response())
-}
-
 async fn request_response(
     client: &Client,
-    method: Method,
-    route: &str,
-    key: Option<&str>,
-    session: Option<uuid::Uuid>,
-    body: Option<Value>,
+    key: &str,
+    session: uuid::Uuid,
+    body: &Value,
 ) -> Result<Response, String> {
-    let mut call = client.request(method, format!("{GO}{route}"));
-    if let Some(key) = key {
-        call = call.bearer_auth(key);
-    }
-    if let Some(session) = session {
-        call = call.header("x-opencode-session", session.to_string());
-    }
-    if let Some(body) = body {
-        call = call.json(&body);
-    }
-    let response = call.send().await.map_err(|error| {
-        if error.is_timeout() {
-            "OpenCode Go долго не отвечает. Попробуйте ещё раз.".to_owned()
-        } else {
-            "Не удалось связаться с OpenCode Go. Проверьте подключение к интернету.".to_owned()
-        }
-    })?;
+    let response = client
+        .post(format!("{GO}/openai/v1/chat/completions"))
+        .bearer_auth(key)
+        .header("x-opencode-session", session.to_string())
+        .json(body)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "OpenCode Go долго не отвечает. Попробуйте ещё раз."
+            } else {
+                "Не удалось связаться с OpenCode Go. Проверьте подключение к интернету."
+            }
+            .to_owned()
+        })?;
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -288,12 +210,8 @@ async fn request_response(
         .to_owned())
 }
 
-fn safe_detail(message: &str, key: Option<&str>) -> String {
-    let redacted = match key {
-        Some(key) => message.replace(key, "[ключ]"),
-        None => message.to_owned(),
-    };
-    redacted.chars().take(360).collect()
+fn safe_detail(message: &str, key: &str) -> String {
+    message.replace(key, "[ключ]").chars().take(360).collect()
 }
 
 #[cfg(test)]
@@ -301,33 +219,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fast_mode_only_changes_thinking_on_flash_fast() {
-        let mut settings = Settings {
-            model: Settings::DEEPSEEK_FAST.into(),
-            topic: "Наука".into(),
-            ..Default::default()
-        };
-        let history = vec![Message {
-            role: Role::User,
-            content: "Почему небо голубое?".into(),
-        }];
-        let mut quick = reply_body(&settings, history.clone());
-        assert_eq!(
-            quick.as_object_mut().unwrap().remove("thinking"),
-            Some(json!({"type":"disabled"}))
-        );
-        assert_eq!(quick["stream"], true);
-        assert_eq!(quick["messages"][1]["content"], history[0].content);
-        settings.quick_replies = false;
-        assert_eq!(quick, reply_body(&settings, history.clone()));
-        settings.quick_replies = true;
-        for model in ["deepseek-v4.1-flash", "deepseek-v4-pro", "another-model"] {
-            settings.model = model.into();
-            assert!(
-                reply_body(&settings, history.clone())
-                    .get("thinking")
-                    .is_none()
-            );
-        }
+    fn replies_use_the_fixed_fast_model() {
+        let body = reply_body("Отвечай кратко.", vec![]);
+        assert_eq!(body["model"], "deepseek-v4.1-flash-fast");
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "Отвечай кратко.");
+        assert_eq!(reply_body("", vec![])["messages"], json!([]));
     }
 }

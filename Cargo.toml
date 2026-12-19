@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-ui-checks = ["rune/tooling"]
+ui-checks = ["rune/tooling", "rune/png"]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "7acc53d3edaad58b6da30998a42f7e162e780bf1", default-features = false, features = ["accessibility", "cpu-boot", "devtools", "embedded-fonts", "layer-effects", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "png", "svg", "text-edit", "text-selection", "direct-dx12", "direct-vulkan"] }
+# The live conversation wave uses Rune's layer-effects renderer.
+rune = { git = "https://github.com/anomalyco/rune", rev = "7acc53d3edaad58b6da30998a42f7e162e780bf1", default-features = false, features = ["accessibility", "cpu-boot", "embedded-fonts", "layer-effects", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "svg", "text-edit", "text-selection", "direct-dx12", "direct-vulkan"] }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "7acc53d3edaad58b6da30998a42f7e162e780bf1", default-features = false }
 base64 = "0.22"
-bzip2 = "0.4"
 dirs = "6"
 dotenvy = "0.15"
 earshot = "1.2.2"
@@ -26,13 +26,12 @@ ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sherpa-onnx-sys = { version = "=1.12.40", default-features = false }
-tar = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 unicode-segmentation = "1"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4"] }
 
-# Keep eSpeak support for English Kokoro and match the bindings to the C ABI.
+# Match the native speech bindings to the bundled C ABI.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 sherpa-onnx = { version = "=1.12.40", default-features = false, features = ["shared"] }
 

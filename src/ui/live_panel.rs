@@ -1,10 +1,12 @@
 use rune::{Color, El, ElementShader, col, el, row, spacer};
 
 use super::icons::{CLOCK, MIC, SOUND, STOP, TRANSCRIBE, WAVE};
-use super::{COMPOSER_HEIGHT, LIVE_WAVE, Palette, composer_status, glyph, icon_button, label};
+use super::{LIVE_WAVE, Palette, composer_status, glyph, icon_button, label};
 use crate::app::{Live, LivePhase, State};
 
-pub(super) fn view(s: &State, live: &Live, p: Palette, reduce_motion: bool) -> El {
+const STATUS_HEIGHT: f32 = 48.0;
+
+pub(super) fn view(s: &State, live: &Live, p: Palette, inset: f32, reduce_motion: bool) -> El {
     let c = Color::srgb;
     let (caption, symbol, tint, brightness, pulse) = match live.phase {
         LivePhase::Starting => ("Подключаем микрофон…", &CLOCK, c(0x76848d), 0.27, 0.08),
@@ -21,10 +23,9 @@ pub(super) fn view(s: &State, live: &Live, p: Palette, reduce_motion: bool) -> E
         }
         LivePhase::Active => ("Слушаю", &MIC, p.accent, 0.39, 0.10),
     };
-    let base = c(0x101419);
     let mut shader = ElementShader::new(LIVE_WAVE)
         .clock(!reduce_motion)
-        .uniform_color(base)
+        .uniform_color(p.bg)
         .uniform_color(c(0x367d9e))
         .uniform_color(tint)
         .uniform_vec4([
@@ -42,21 +43,21 @@ pub(super) fn view(s: &State, live: &Live, p: Palette, reduce_motion: bool) -> E
     col()
         .key("live-panel")
         .w_full()
-        .h(COMPOSER_HEIGHT)
-        .clip_rounded(11.0)
-        .fill(base)
-        .border(1.0, p.border)
+        .h(0.0)
+        .grow(1.0)
+        .shrink()
+        .justify_end()
         .child(
             el().key("live-wave")
-                .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
-                .fill(base)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(STATUS_HEIGHT))
                 .shader(shader),
         )
         .child(
             row()
+                .key("live-status")
                 .w_full()
-                .h(48.0)
-                .px(10.0)
+                .h(STATUS_HEIGHT)
+                .px(inset)
                 .center_y()
                 .gap(8.0)
                 .child(
@@ -67,14 +68,11 @@ pub(super) fn view(s: &State, live: &Live, p: Palette, reduce_motion: bool) -> E
                         .h(30.0)
                         .center_y()
                         .gap(7.0)
-                        .px(8.0)
-                        .radius(6.0)
-                        .fill(base)
                         .child(glyph(symbol, 16.0, tint))
                         .child(label(caption, 12.5, 550.0, p.ink)),
                 )
                 .child(spacer().grow(1.0))
-                .child(if !s.notice.is_empty() || s.installing.is_some() {
+                .child(if !s.notice.is_empty() {
                     composer_status(s, p)
                 } else {
                     el().size(30.0, 30.0)
@@ -92,9 +90,7 @@ pub(super) fn view(s: &State, live: &Live, p: Palette, reduce_motion: bool) -> E
                             s.toggle_live();
                         },
                     )
-                    .size(32.0, 32.0)
-                    .fill(p.field)
-                    .border(1.0, p.border),
+                    .size(32.0, 32.0),
                 ),
         )
 }

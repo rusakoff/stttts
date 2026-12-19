@@ -16,7 +16,7 @@ use crate::echo::{SoftwareEcho, Tap};
 use crate::live_voice::{FRAME, TurnDetector, TurnEvent};
 use crate::microphone::{LiveMicEvent, WAV_RATE, check_permission, pcm_wave, resample};
 
-const PLAYBACK_RATES: [u32; 3] = [22_050, 40_000, 48_000];
+use crate::zonos::PCM_RATE;
 const PLAYBACK_LOOKAHEAD: usize = 3;
 const START_SETTLE: Duration = Duration::from_millis(450);
 const ROUTE_SETTLE: Duration = Duration::from_millis(300);
@@ -43,7 +43,7 @@ enum Command {
     Queue {
         playback: u32,
         clip: u32,
-        source: ClipSource,
+        parts: mpsc::Receiver<Vec<u8>>,
         result: mpsc::Sender<Result<bool, String>>,
     },
     AudioEnded {
@@ -124,26 +124,17 @@ impl VoiceIo {
         Ok(())
     }
 
-    pub fn queue(&self, playback: u32, clip: u32, wav: Vec<u8>) -> Result<bool, String> {
-        self.queue_source(playback, clip, ClipSource::Wav(wav))
-    }
-
     pub fn stream(
         &self,
         playback: u32,
         clip: u32,
-        rate: u32,
         parts: mpsc::Receiver<Vec<u8>>,
     ) -> Result<bool, String> {
-        self.queue_source(playback, clip, ClipSource::Stream { rate, parts })
-    }
-
-    fn queue_source(&self, playback: u32, clip: u32, source: ClipSource) -> Result<bool, String> {
         let (result, response) = mpsc::channel();
         if !self.send(Command::Queue {
             playback,
             clip,
-            source,
+            parts,
             result,
         })? {
             return Ok(false);
@@ -183,43 +174,21 @@ struct Playback {
     finished_at: Option<Instant>,
 }
 
-enum ClipSource {
-    Wav(Vec<u8>),
-    Stream {
-        rate: u32,
-        parts: mpsc::Receiver<Vec<u8>>,
-    },
-}
-
 struct Clip {
     id: u32,
-    rate: u32,
     parts: Option<mpsc::Receiver<Vec<u8>>>,
     scheduled: VecDeque<(u64, Vec<u8>)>,
     next_block: u64,
 }
 
 impl Clip {
-    fn new(id: u32, source: ClipSource) -> Result<Self, String> {
-        let (rate, parts, scheduled) = match source {
-            ClipSource::Wav(wav) => {
-                let (rate, pcm) = pcm_data(&wav)?;
-                (rate, None, VecDeque::from([(0, pcm.to_vec())]))
-            }
-            ClipSource::Stream { rate, parts } => (rate, Some(parts), VecDeque::new()),
-        };
-        if !PLAYBACK_RATES.contains(&rate) {
-            return Err(format!(
-                "Неподдерживаемая частота голосового ответа: {rate} Гц."
-            ));
-        }
-        Ok(Self {
+    fn new(id: u32, parts: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
             id,
-            rate,
-            parts,
-            scheduled,
-            next_block: 1,
-        })
+            parts: Some(parts),
+            scheduled: VecDeque::new(),
+            next_block: 0,
+        }
     }
 
     fn drained(&self) -> bool {
@@ -277,7 +246,7 @@ struct Player {
 
 struct AudioEngine {
     engine: Retained<AVAudioEngine>,
-    players: Vec<Player>,
+    player: Player,
     rate: u32,
     software_echo: Option<SoftwareEcho>,
 }
@@ -416,21 +385,16 @@ impl AudioEngine {
                 )
             };
             let mixer = engine.mainMixerNode();
-            let mut players = Vec::with_capacity(PLAYBACK_RATES.len());
-            // Keep each synthesizer's sample rate in the same graph as the mic.
-            // The mixer converts each input to the output device's format.
-            for rate in PLAYBACK_RATES {
-                let format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
-                    AVAudioFormat::alloc(),
-                    f64::from(rate),
-                    1,
-                )
-                .ok_or("Не удалось настроить формат голосового ответа.")?;
-                let node = AVAudioPlayerNode::new();
-                engine.attachNode(&node);
-                engine.connect_to_format(&node, &mixer, Some(&format));
-                players.push(Player { node, format });
-            }
+            let format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
+                AVAudioFormat::alloc(),
+                f64::from(PCM_RATE),
+                1,
+            )
+            .ok_or("Не удалось настроить формат голосового ответа.")?;
+            let node = AVAudioPlayerNode::new();
+            engine.attachNode(&node);
+            engine.connect_to_format(&node, &mixer, Some(&format));
+            let player = Player { node, format };
             if matches!(mode, EchoMode::SystemWithSpeakerFormat) && device_channels > 0 {
                 // Some voice-processing routes require an explicit connection
                 // at the capture clock with the hardware's speaker layout.
@@ -463,7 +427,7 @@ impl AudioEngine {
             Ok((
                 Self {
                     engine,
-                    players,
+                    player,
                     rate,
                     software_echo,
                 },
@@ -484,11 +448,7 @@ impl AudioEngine {
         if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 4_000_000 {
             return Err("Повреждён буфер голосового ответа.".into());
         }
-        let index = PLAYBACK_RATES
-            .iter()
-            .position(|&rate| rate == clip.rate)
-            .expect("validated clip rate");
-        let player = &self.players[index];
+        let player = &self.player;
         let frames = pcm.len() / 2;
         unsafe {
             let buffer = AVAudioPCMBuffer::initWithPCMFormat_frameCapacity(
@@ -532,15 +492,11 @@ impl AudioEngine {
 
     fn set_playback_volume(&self, volume: f32) {
         // Change player volume upstream of the echo reference tap.
-        for player in &self.players {
-            unsafe { player.node.setVolume(volume) };
-        }
+        unsafe { self.player.node.setVolume(volume) };
     }
 
     fn stop_audio(&self) {
-        for player in &self.players {
-            unsafe { player.node.stop() };
-        }
+        unsafe { self.player.node.stop() };
     }
 }
 
@@ -557,6 +513,7 @@ impl Drop for AudioEngine {
     }
 }
 
+#[cfg(test)]
 fn pcm_data(wav: &[u8]) -> Result<(u32, &[u8]), String> {
     let count = |offset| {
         let bytes: [u8; 4] = wav.get(offset..offset + 4)?.try_into().ok()?;
@@ -713,7 +670,7 @@ fn process_audio(
             Ok(Command::Queue {
                 playback: id,
                 clip,
-                source,
+                parts,
                 result,
             }) => {
                 let queued = if playback.can_play(id) {
@@ -722,21 +679,9 @@ fn process_audio(
                         audio.stop_audio();
                         restoring_audio = false;
                     }
-                    Clip::new(clip, source).and_then(|current| {
-                        for (block, pcm) in &current.scheduled {
-                            audio.schedule(
-                                id,
-                                &current,
-                                *block,
-                                pcm,
-                                playback.generation,
-                                callbacks,
-                            )?;
-                        }
-                        playback.active = Some(id);
-                        playback.clip = Some(current);
-                        Ok(true)
-                    })
+                    playback.active = Some(id);
+                    playback.clip = Some(Clip::new(clip, parts));
+                    Ok(true)
                 } else {
                     Ok(false)
                 };
@@ -812,7 +757,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_the_vosk_wav_header_and_rejects_truncated_audio() {
+    fn validates_acoustic_test_wav() {
         let mut wav = pcm_wave(&[123, -456]);
         wav[24..28].copy_from_slice(&22050_u32.to_le_bytes());
         wav[28..32].copy_from_slice(&44100_u32.to_le_bytes());
@@ -838,7 +783,6 @@ mod tests {
             active: Some(7),
             clip: Some(Clip {
                 id: 2,
-                rate: 22_050,
                 parts: None,
                 scheduled: VecDeque::from([(0, vec![0, 0]), (1, vec![0, 0])]),
                 next_block: 2,
@@ -882,8 +826,10 @@ mod tests {
             panic!("audio graph did not report its mode");
         };
         eprintln!("Initial echo cancellation: {}", mode());
-        let wav = crate::microphone::pcm_wave_at(&[0; 22_050], 22_050);
-        assert!(voice.queue(1, 1, wav).unwrap());
+        let (sender, parts) = mpsc::channel();
+        sender.send(vec![0; PCM_RATE as usize * 2]).unwrap();
+        drop(sender);
+        assert!(voice.stream(1, 1, parts).unwrap());
         assert!(voice.send(Command::ResetEngine).unwrap());
         eprintln!("Reconnected with echo cancellation: {}", mode());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -909,6 +855,7 @@ mod tests {
         let path = std::env::var_os("EFIR_TEST_ECHO_WAV").expect("set EFIR_TEST_ECHO_WAV");
         let wav = std::fs::read(path).unwrap();
         let (rate, pcm) = pcm_data(&wav).unwrap();
+        assert_eq!(rate, PCM_RATE);
         let voice = VoiceIo::default();
         let (send, receive) = mpsc::channel();
         voice
@@ -923,7 +870,7 @@ mod tests {
                 send.send(block.to_vec()).unwrap();
             }
             drop(send);
-            assert!(voice.stream(id, 1, rate, parts).unwrap());
+            assert!(voice.stream(id, 1, parts).unwrap());
         };
         let start = Instant::now();
         stream(1);

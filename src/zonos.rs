@@ -1,13 +1,11 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::blocking::{Client, Response};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const PCM_RATE: u32 = 22_050;
@@ -17,26 +15,27 @@ fn error(err: impl std::fmt::Display) -> String {
     format!("ZONOS3-Mini: {err}")
 }
 
-pub fn binary(script: &Path) -> PathBuf {
-    #[cfg(windows)]
+pub fn binary() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
-        return exe.with_file_name("zonos3-server.exe");
+        let name = if cfg!(windows) {
+            "zonos3-server.exe"
+        } else {
+            "zonos3-server"
+        };
+        let bundled = exe.with_file_name(name);
+        if cfg!(windows)
+            || exe
+                .parent()
+                .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+            || bundled.is_file()
+        {
+            return bundled;
+        }
     }
-    let root = script
-        .ancestors()
-        .nth(2)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")));
-    if root.file_name().is_some_and(|name| name == "Resources") {
-        root.with_file_name("MacOS").join("zonos3-server")
-    } else {
-        root.join("target/zonos-native/zonos3-server")
-    }
-}
-
-struct Speaker {
-    updated: SystemTime,
-    size: u64,
-    id: String,
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), |dir| root.join(dir));
+    target.join("zonos-native/zonos3-server")
 }
 
 pub struct Server {
@@ -44,7 +43,7 @@ pub struct Server {
     client: Client,
     address: String,
     token: String,
-    speakers: HashMap<PathBuf, Speaker>,
+    speaker: Option<String>,
     warmed: bool,
 }
 
@@ -79,20 +78,13 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        if std::env::var_os("ZONOS3_FFMPEG").is_none()
-            && let Some(ffmpeg) = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
-                .into_iter()
-                .find(|path| Path::new(path).is_file())
-        {
-            command.env("ZONOS3_FFMPEG", ffmpeg);
-        }
         let child = command.spawn().map_err(error)?;
         let mut server = Self {
             child,
             client,
             address: String::new(),
             token,
-            speakers: HashMap::new(),
+            speaker: None,
             warmed: false,
         };
         let stderr = server.child.stderr.take().expect("piped ZONOS stderr");
@@ -155,39 +147,26 @@ impl Server {
         Err(error(detail.unwrap_or_else(|| status.to_string())))
     }
 
-    fn speaker(&mut self, reference: &Path) -> Result<String, String> {
-        let meta = reference.metadata().map_err(error)?;
-        let updated = meta.modified().map_err(error)?;
-        if let Some(speaker) = self.speakers.get(reference)
-            && speaker.updated == updated
-            && speaker.size == meta.len()
-        {
-            return Ok(speaker.id.clone());
+    fn speaker(&mut self, reference: &[u8]) -> Result<String, String> {
+        if let Some(id) = &self.speaker {
+            return Ok(id.clone());
         }
-        let audio = fs::read(reference).map_err(error)?;
         let body = self.post(
             "/v2/speakers",
-            json!({"speaker_audio_base64": STANDARD.encode(audio), "speaker_audio_name": "recording.wav"}),
+            json!({"speaker_audio_base64": STANDARD.encode(reference), "speaker_audio_name": "recording.wav"}),
         )?.json::<Value>().map_err(error)?;
         let id = body["id"]
             .as_str()
             .ok_or_else(|| error("голос не зарегистрирован."))?
             .to_owned();
-        self.speakers.insert(
-            reference.to_owned(),
-            Speaker {
-                updated,
-                size: meta.len(),
-                id: id.clone(),
-            },
-        );
+        self.speaker = Some(id.clone());
         Ok(id)
     }
 
-    pub fn warm(&mut self, reference: &Path) -> Result<(), String> {
+    pub fn warm(&mut self, reference: &[u8]) -> Result<(), String> {
         // The first generation also computes this voice's embedding. Once
         // warmed, a cached profile switches without an extra spoken phrase.
-        if self.warmed && self.speakers.contains_key(reference) {
+        if self.warmed {
             return Ok(());
         }
         self.stream("Сегодня назначим две встречи.", reference, |_| true)
@@ -195,25 +174,14 @@ impl Server {
 
     pub fn stream(
         &mut self,
-        text: &str,
-        reference: &Path,
-        send: impl FnMut(Vec<u8>) -> bool,
-    ) -> Result<(), String> {
-        self.stream_report(text, reference, send, |_| {})
-    }
-
-    pub fn stream_report(
-        &mut self,
         mut text: &str,
-        reference: &Path,
+        reference: &[u8],
         mut send: impl FnMut(Vec<u8>) -> bool,
-        mut report: impl FnMut(&str),
     ) -> Result<(), String> {
         let speaker = self.speaker(reference)?;
         loop {
             let end = crate::sentences::speech_chunk_end(text, 360);
             let fragment = text[..end].trim();
-            report(fragment);
             let mut response = self.post(
                 "/v2/generate",
                 json!({

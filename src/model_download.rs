@@ -83,6 +83,7 @@ pub fn file(
         )
         .is_ok_and(|(_, sum)| sum == digest)
     {
+        progress(size);
         return Ok(());
     }
     let mut response = client

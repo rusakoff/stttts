@@ -1,57 +1,27 @@
-use crate::profiles::{self, Profile, ProfileId, Sample};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use rune::{
-    AudioClip, AudioClipPlayer, AudioOutput, AudioOutputSpec, AudioOutputState, SampleFormat,
-    SecretInput, TextEdit, Tx, Waker,
+    AudioOutput, AudioOutputSpec, AudioOutputState, SampleFormat, SecretInput, TextEdit, Tx, Waker,
 };
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::engine::{Engine, Event, Events, Install, voice};
-use crate::go::{Message, Model, Role};
+use crate::credentials::KeySource;
+use crate::engine::{Engine, Event, Events, Install};
+use crate::go::{Message, Role};
+use crate::instructions::Instructions;
 use crate::live_voice::PauseHint;
-use crate::sentences::{
-    PASSAGE_CHAR_LIMIT, Sentences, SpeechHints, is_english_text, take_passage, take_with_followup,
-};
-use crate::settings::{
-    Intonation, KeySource, QwenSize, Settings, SileroVersion, TtsEngine, XVibeVoice,
-};
-use crate::speech::Voice;
+use crate::sentences::spoken_text;
+use crate::zonos::PCM_RATE;
 
-pub const MODELS_INSTALLED: &str = "Модели установлены.";
+use crate::speech::Progress;
 
-// Keep pronunciation local. Only content is included in subsequent Go requests.
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
-    spoken: Option<String>,
-}
-
-impl ChatMessage {
-    fn new(role: Role, text: String, hints: SpeechHints) -> Self {
-        let (content, spoken) = match hints.chat_text(&text) {
-            std::borrow::Cow::Borrowed(_) => (text, None),
-            std::borrow::Cow::Owned(clean) => (clean, Some(text)),
-        };
-        Self {
-            role,
-            content,
-            spoken,
-        }
-    }
-
-    pub fn replay_text(&self, voice: Voice) -> &str {
-        if voice.is_silero() {
-            self.spoken.as_deref().unwrap_or(&self.content)
-        } else {
-            &self.content
-        }
-    }
 }
 
 pub struct Chat {
@@ -92,70 +62,14 @@ pub struct Reply {
     pub id: u32,
     pub content: String,
     partial: String,
-    hints: SpeechHints,
-    voice: Voice,
     live: bool,
     task: JoinHandle<()>,
 }
 
 impl Reply {
-    pub fn display_text(&self) -> std::borrow::Cow<'_, str> {
-        self.hints.chat_text(&self.partial)
+    pub fn display_text(&self) -> &str {
+        &self.partial
     }
-}
-
-fn reply_settings(settings: &Settings, sound: &Settings, live: bool) -> Settings {
-    let mut request = Settings {
-        model: settings.model.clone(),
-        quick_replies: settings.quick_replies,
-        early_replies: settings.early_replies,
-        topic: settings.topic.clone(),
-        prompt: settings.prompt.clone(),
-        auto_speak: settings.auto_speak,
-        silero_stress: settings.silero_stress,
-        ..sound.clone()
-    };
-    if live {
-        request.prompt.push_str(concat!(
-            "\n\nВ живом разговоре по возможности начни ответ с законченного предложения по существу длиной до семи слов. ",
-            "Говори разговорными фразами, без вводных похвал и пересказа вопроса. Если нужно, добавь подробности.",
-        ));
-    } else if request.auto_speak
-        && request.fast_chat()
-        && matches!(voice(&request), Voice::QwenRu(..))
-    {
-        request.prompt.push_str(concat!(
-            "\n\nЕсли формат ответа позволяет, начни с законченного предложения по существу длиной до семи слов. ",
-            "Для озвучки по-русски пиши ё и используй естественную пунктуацию.",
-        ));
-    }
-    if request.use_silero_stress() {
-        request.prompt.push_str(concat!(
-            "\n\nДля русской озвучки пиши ё и используй естественную пунктуацию. ",
-            "Только в словах с неоднозначным чтением ставь ударение по смыслу знаком U+0301 после гласной. ",
-            "Например, я плачу́ за кофе, а пла́чу от счастья. На горе́ стоял за́мок, на двери висел замо́к. ",
-            "Не добавляй разметку в код, ссылки и цитаты. Не используй для ударений плюсы, теги или пояснения.",
-        ));
-    }
-    if request.use_silero_focus() {
-        if request.intonation() == Intonation::Natural {
-            request.prompt.push_str(concat!(
-                "\n\nПиши так, как сказал бы это собеседнику вслух. Начни с короткой законченной мысли. ",
-                "Связывай следующие предложения по смыслу, меняй их длину. Ставь вопросительный знак в вопросах, ",
-                "тире перед пояснением и многоточие только при настоящей заминке. ",
-                "Редко выделяй одно русское слово знаками ‹ ›, когда уточняешь его в вопросе или противопоставляешь ",
-                "две мысли. Например, «Мы приедем не завтра, а ‹сегодня›». Оставь код, цитаты и ссылки без разметки. ",
-                "Не вставляй SSML или описания эмоций.",
-            ));
-        } else {
-            request.prompt.push_str(concat!(
-                "\n\nПиши для устной беседы. Чередуй короткие и развёрнутые фразы, расставляй паузы пунктуацией. ",
-                "Когда есть важное различие или неожиданная деталь, выдели одно русское слово знаками ‹ ›. ",
-                "Например, «Мы приедем не завтра, а ‹сегодня›». Используй это редко, без разметки в коде и ссылках.",
-            ));
-        }
-    }
-    request
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,155 +251,53 @@ pub enum Recording {
     Recognizing,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Section {
-    Connection,
-    Chat,
-    Voice,
-    Models,
-}
-
-pub struct SampleEditor {
-    pub name: TextEdit,
-    pub transcript: TextEdit,
-    pub wav: Vec<u8>,
-}
-
-pub struct Editor {
-    pub tuning_open: bool,
-    pub profile_message: String,
-    pub importing: Option<u32>,
-    pub sample: Option<SampleEditor>,
-    pub removing: Option<ProfileId>,
-    pub section: Section,
-    pub key: SecretInput,
-    pub model: TextEdit,
-    pub topic: TextEdit,
-    pub prompt: TextEdit,
-    pub values: Settings,
-}
-
-impl Editor {
-    fn new(values: &Settings, section: Section) -> Self {
-        Self {
-            section,
-            tuning_open: false,
-            profile_message: String::new(),
-            importing: None,
-            sample: None,
-            removing: None,
-            key: SecretInput::default(),
-            model: TextEdit::new(&values.model),
-            topic: TextEdit::new(&values.topic),
-            prompt: TextEdit::new(&values.prompt),
-            values: values.clone(),
-        }
-    }
-
-    pub fn select_profile(&mut self, id: ProfileId) {
-        match self.values.tts_engine {
-            TtsEngine::XVibePocketTts => self.values.xvibe_voice = XVibeVoice::Profile(id),
-            TtsEngine::Zonos3Mini => self.values.zonos_profile = id,
-            _ => self.values.qwen_ru_profile = id,
-        }
-        self.removing = None;
-        self.profile_message.clear();
-    }
-
-    fn settings(&self) -> Settings {
-        Settings {
-            model: self
-                .model
-                .text
-                .trim()
-                .trim_start_matches("opencode-go/")
-                .into(),
-            topic: self.topic.text.clone(),
-            prompt: self.prompt.text.clone(),
-            ..self.values.clone()
-        }
-    }
-}
-
-pub const QWEN_SAMPLE: &str = "Слушай, а ты помнишь тот дом у моря? Знаешь, что я запомнил лучше всего? Тишину — и этот тёплый ветер с моря.";
-
-enum Prepared {
-    Wav(Vec<u8>),
-    Stream(u32, mpsc::Receiver<Vec<u8>>),
-}
-
 struct Playback {
     id: u32,
-    voice: Voice,
     live: bool,
     cancelled: Arc<AtomicBool>,
-    replay: bool,
-    message: Option<(usize, bool)>,
-    english_fallback: bool,
-    sentences: Sentences,
-    queue: VecDeque<String>,
-    reply_chars: usize,
-    zonos_whole_reply: bool,
-    zonos_stress: bool,
-    xvibe_stress: bool,
-    ready: VecDeque<Prepared>,
-    waiting_for_context: bool,
-    synthesizing: bool,
+    message: Option<usize>,
+    text: Option<String>,
     dispatching: bool,
-    active: Option<u32>,
-    clip: u32,
+    active: bool,
     closed: bool,
 }
 
-impl Playback {
-    // Let a short follow-up collect a neighbour only while another clip is playing.
-    fn natural_followup(&self) -> bool {
-        self.active.is_some()
-            && matches!(
-                self.voice,
-                Voice::Silero {
-                    version: SileroVersion::V56,
-                    intonation: Intonation::Natural,
-                    ..
-                } | Voice::OpenVoice {
-                    intonation: Intonation::Natural,
-                    ..
-                }
-            )
-    }
+pub struct InstructionsEditor {
+    pub general: TextEdit,
+    pub live: TextEdit,
+    pub context: TextEdit,
+    pub key: SecretInput,
+    pub key_error: String,
+    pub error: String,
+}
 
-    fn next_text(&mut self, english_ready: bool) -> Option<String> {
-        if matches!(self.voice, Voice::Zonos3Mini(..)) && self.zonos_whole_reply {
-            if !self.closed || self.queue.is_empty() {
-                return None;
-            }
-            return Some(self.queue.drain(..).collect::<Vec<_>>().join(" "));
+impl From<&Instructions> for InstructionsEditor {
+    fn from(value: &Instructions) -> Self {
+        Self {
+            general: TextEdit::new(value.general.clone()),
+            live: TextEdit::new(value.live.clone()),
+            context: TextEdit::new(value.context.clone()),
+            key: SecretInput::empty(),
+            key_error: String::new(),
+            error: String::new(),
         }
-        if matches!(
-            self.voice,
-            Voice::Zonos3Mini(..) | Voice::XVibePocketTts { .. }
-        ) {
-            if self.reply_chars <= PASSAGE_CHAR_LIMIT {
-                return if self.closed {
-                    take_passage(&mut self.queue, english_ready, false)
-                } else {
-                    None
-                };
-            }
-            return take_with_followup(&mut self.queue, english_ready, self.closed);
-        }
-        if !self.voice.is_silero() && !matches!(self.voice, Voice::QwenRu(..)) {
-            return self.queue.pop_front();
-        }
-        let waiting = self.waiting_for_context && !self.closed;
-        if waiting && self.natural_followup() && self.queue.len() == 1 {
-            return None;
-        }
-        take_passage(
-            &mut self.queue,
-            english_ready,
-            waiting && matches!(self.voice, Voice::QwenRu(..)),
-        )
+    }
+}
+
+pub enum InstallStatus {
+    Preparing,
+    Working(Progress),
+    Finished(Result<(), String>),
+}
+
+pub struct Installation {
+    pub kind: Install,
+    pub status: InstallStatus,
+}
+
+impl Installation {
+    fn active(&self) -> bool {
+        !matches!(self.status, InstallStatus::Finished(_))
     }
 }
 
@@ -495,43 +307,21 @@ pub struct State {
     events: Events,
     inbox: mpsc::Receiver<Event>,
     serial: u32,
-    pub settings: Settings,
-    composer_sound: Option<Settings>,
-    pub editor: Option<Editor>,
     pub key_source: KeySource,
     pub loading_key: bool,
+    pub key_saving: bool,
     pub gigaam_ready: bool,
-    pub vosk_ready: bool,
-    pub silero_ready: bool,
-    pub silero_v4_ready: bool,
-    pub openvoice_ready: bool,
-    pub rvc_ready: bool,
-    pub kokoro_ready: bool,
-    pub piper_ready: bool,
-    pub tiny_voca_ru_ready: bool,
-    pub xvibe_ready: bool,
     pub zonos_ready: bool,
-    pub kokoro_ru_ready: bool,
-    pub profiles: Vec<Profile>,
-    pub qwen_ru_ready: bool,
-    pub qwen_compact_ready: bool,
-    pub installing: Option<Install>,
-    pub saving: bool,
-    pub checking: bool,
-    pub storing_key: bool,
-    pub fetching_models: bool,
-    pub models: Vec<Model>,
-    pub progress: String,
+    pub installation: Option<Installation>,
     pub notice: String,
-    pub sidebar_visible: bool,
-    pub composer_visible: bool,
+    instructions: Instructions,
+    pub instructions_editor: Option<InstructionsEditor>,
     pub chats: Vec<Chat>,
     pub active: usize,
     pub reply: Option<Reply>,
     pub live: Option<Live>,
     pub recording: Recording,
     playback: Option<Playback>,
-    pending_save: Option<Settings>,
     record_clock: Option<JoinHandle<()>>,
     last_go_activity: Option<Instant>,
 }
@@ -540,9 +330,6 @@ impl State {
     pub fn new() -> Self {
         let engine =
             Arc::new(Engine::new().expect("Не удалось открыть каталоги и сетевой клиент Эфира"));
-        let loaded = engine.store.load();
-        let notice = loaded.as_ref().err().cloned().unwrap_or_default();
-        let mut settings = loaded.unwrap_or_default();
         let (events, inbox) = Events::new();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -551,99 +338,93 @@ impl State {
             .expect("Не удалось запустить фоновые задачи");
         let key_source = KeySource::Missing;
         let gigaam_ready = engine.speech.gigaam_ready();
-        let vosk_ready = engine.speech.vosk_ready();
-        let silero_ready = engine.speech.silero_ready(SileroVersion::V56);
-        let silero_v4_ready = engine.speech.silero_ready(SileroVersion::V4);
-        let rvc_ready = engine.speech.rvc_ready();
-        let openvoice_ready = engine.speech.openvoice_ready();
-        let kokoro_ready = engine.speech.kokoro_ready();
-        let piper_ready = engine.speech.piper_ready();
-        let tiny_voca_ru_ready = engine.speech.tiny_voca_ru_ready();
-        let xvibe_ready = engine.speech.xvibe_ready();
         let zonos_ready = engine.speech.zonos_ready();
-        let kokoro_ru_ready = engine.speech.kokoro_ru_ready();
-        let profiles = profiles::library(&engine.speech.profiles_dir());
-        if !profiles.iter().any(|p| p.id == settings.qwen_ru_profile) {
-            settings.qwen_ru_profile = profiles[0].id;
-        }
-        if !profiles.iter().any(|p| p.id == settings.zonos_profile) {
-            settings.zonos_profile = ProfileId::Eugene;
-        }
-        if let XVibeVoice::Profile(id) = settings.xvibe_voice
-            && !profiles.iter().any(|profile| profile.id == id)
-        {
-            settings.xvibe_voice = XVibeVoice::default();
-        }
-        if let Some(id) = settings.silero_voice.openvoice_profile()
-            && !profiles.iter().any(|profile| profile.id == id)
-        {
-            settings.silero_voice = crate::settings::SileroVoice::Eugene;
-        }
-        let qwen_ru_ready = engine.speech.qwen_ru_ready(QwenSize::Ru17);
-        let qwen_compact_ready = engine.speech.qwen_ru_ready(QwenSize::Base06);
+        let (instructions, notice) = match Instructions::load(&engine.instructions_path) {
+            Ok(instructions) => (instructions, String::new()),
+            Err(error) => (Instructions::default(), error),
+        };
         Self {
             engine,
             runtime,
             events,
             inbox,
-            settings,
-            composer_sound: None,
             notice,
-            sidebar_visible: true,
-            composer_visible: true,
+            instructions,
+            instructions_editor: None,
             gigaam_ready,
-            vosk_ready,
-            silero_ready,
-            silero_v4_ready,
-            openvoice_ready,
-            rvc_ready,
-            kokoro_ready,
-            piper_ready,
-            tiny_voca_ru_ready,
-            xvibe_ready,
             zonos_ready,
-            kokoro_ru_ready,
-            profiles,
-            qwen_ru_ready,
-            qwen_compact_ready,
             key_source,
             loading_key: true,
+            key_saving: false,
             serial: 0,
-            editor: None,
-            installing: None,
-            saving: false,
-            checking: false,
-            storing_key: false,
-            fetching_models: false,
-            models: Vec::new(),
-            progress: String::new(),
+            installation: None,
             chats: vec![Chat::new()],
             active: 0,
             reply: None,
             live: None,
             recording: Recording::Idle,
             playback: None,
-            pending_save: None,
             record_clock: None,
             last_go_activity: None,
         }
     }
 
+    pub fn open_instructions(&mut self) {
+        self.instructions_editor = Some(InstructionsEditor::from(&self.instructions));
+    }
+
+    pub fn reset_instructions(&mut self) {
+        if let Some(editor) = &mut self.instructions_editor {
+            let defaults = Instructions::default();
+            editor.general = TextEdit::new(defaults.general);
+            editor.live = TextEdit::new(defaults.live);
+            editor.error.clear();
+        }
+    }
+
+    pub fn save_go_key(&mut self) {
+        let Some(editor) = &mut self.instructions_editor else {
+            return;
+        };
+        if self.key_saving || editor.key.is_empty() {
+            return;
+        }
+        let key = editor
+            .key
+            .expose_secret(|key| SecretInput::new(key.to_owned()));
+        editor.key_error.clear();
+        self.key_saving = true;
+        let engine = Arc::clone(&self.engine);
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            events.send(Event::KeySaved(
+                key.expose_secret(|key| engine.store.save_key(key)),
+            ));
+        });
+    }
+
+    pub fn save_instructions(&mut self) {
+        let Some(editor) = &mut self.instructions_editor else {
+            return;
+        };
+        let instructions = Instructions {
+            general: editor.general.text.trim().to_owned(),
+            live: editor.live.text.trim().to_owned(),
+            context: editor.context.text.trim().to_owned(),
+        };
+        match instructions.save(&self.engine.instructions_path) {
+            Ok(()) => {
+                self.instructions = instructions;
+                self.instructions_editor = None;
+            }
+            Err(error) => editor.error = error,
+        }
+    }
+
     pub fn setup(&mut self, wake: Waker) {
         self.events.bind(wake);
-        let selected = voice(&self.settings);
-        if matches!(
-            selected,
-            Voice::Piper
-                | Voice::TinyVocaRu { .. }
-                | Voice::XVibePocketTts { .. }
-                | Voice::QwenRu(..)
-                | Voice::Zonos3Mini(..)
-                | Voice::Silero { .. }
-                | Voice::OpenVoice { .. }
-        ) && self.voice_ready(selected)
-        {
-            self.warm(selected);
+        if self.zonos_ready {
+            self.warm_voice();
         }
         if self.loading_key {
             let engine = Arc::clone(&self.engine);
@@ -651,11 +432,6 @@ impl State {
             self.runtime.spawn_blocking(move || {
                 events.send(Event::KeySource(engine.store.key_source()));
             });
-        }
-        if cfg!(windows) && !self.gigaam_ready {
-            self.install(Install::GigaAm);
-        } else if cfg!(windows) && matches!(selected, Voice::Vosk { .. }) && !self.vosk_ready {
-            self.install(Install::Vosk);
         }
     }
 
@@ -684,77 +460,24 @@ impl State {
             && self.key_source != KeySource::Missing
             && !self.chat().draft.text.trim().is_empty()
     }
-    pub fn voice_ready(&self, selected: Voice) -> bool {
-        match selected {
-            Voice::OpenVoice { profile, .. } => {
-                self.openvoice_ready && self.profiles.iter().any(|entry| entry.id == profile)
-            }
-            Voice::Silero { speaker, .. } if speaker.is_rvc() && !self.rvc_ready => false,
-            Voice::Silero { version, .. } => match version {
-                SileroVersion::V56 => self.silero_ready,
-                SileroVersion::V4 => self.silero_v4_ready,
-            },
-            Voice::Vosk { .. } => self.vosk_ready,
-            Voice::Kokoro => self.kokoro_ready,
-            Voice::Piper => self.piper_ready,
-            Voice::TinyVocaRu { .. } => self.tiny_voca_ru_ready,
-            Voice::XVibePocketTts {
-                speaker: XVibeVoice::Profile(id),
-            } => self.xvibe_ready && self.profiles.iter().any(|profile| profile.id == id),
-            Voice::XVibePocketTts { .. } => self.xvibe_ready,
-            Voice::KokoroRu { .. } => self.kokoro_ru_ready,
-            Voice::QwenRu(id, size) => {
-                self.qwen_ready_for(size) && self.profiles.iter().any(|p| p.id == id)
-            }
-            Voice::Zonos3Mini(id, rvc) => {
-                self.zonos_ready && (rvc.is_none() || self.rvc_ready) && self.profiles.iter().any(|profile| profile.id == id)
-            }
-        }
-    }
-    pub fn current_voice_ready(&self) -> bool {
-        self.voice_ready(voice(self.composer_sound()))
-    }
-
-    pub fn composer_sound(&self) -> &Settings {
-        self.composer_sound.as_ref().unwrap_or(&self.settings)
-    }
-
-    pub fn select_composer_sound(&mut self, select: impl FnOnce(&mut Settings)) {
-        if self.can_edit() && self.editor.is_none() {
-            let previous = voice(self.composer_sound());
-            select(
-                self.composer_sound
-                    .get_or_insert_with(|| self.settings.clone()),
-            );
-            if voice(self.composer_sound()) != previous {
-                self.stop_playback();
-                self.notice.clear();
-            }
-        }
-    }
-
-    pub fn composer_sound_install(&self) -> Option<Install> {
-        self.voice_install(voice(self.composer_sound()))
-    }
-
     pub fn playing(&self) -> bool {
         self.playback.is_some()
     }
 
     pub fn is_speaking(&self) -> bool {
-        self.playback.as_ref().is_some_and(|p| p.active.is_some())
+        self.playback.as_ref().is_some_and(|p| p.active)
     }
 
     pub fn live_is_speaking(&self) -> bool {
         self.playback
             .as_ref()
-            .is_some_and(|p| p.live && !p.dispatching && p.active.is_some())
+            .is_some_and(|p| p.live && !p.dispatching && p.active)
     }
 
-    pub fn replaying_message(&self, index: usize, comparison: bool) -> bool {
+    pub fn replaying_message(&self, index: usize) -> bool {
         self.playback
             .as_ref()
-            .is_some_and(|p| p.message == Some((index, comparison)))
+            .is_some_and(|p| p.message == Some(index))
     }
 
     pub fn can_live(&self) -> bool {
@@ -764,7 +487,7 @@ impl State {
                 self.can_edit()
                     && self.key_source != KeySource::Missing
                     && self.gigaam_ready
-                    && self.current_voice_ready()
+                    && self.zonos_ready
             }
         }
     }
@@ -816,300 +539,14 @@ impl State {
         }
     }
 
-    pub fn open_settings(&mut self, section: Section) {
-        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
-            return;
-        }
-        self.notice.clear();
-        self.editor = Some(Editor::new(&self.settings, section));
-    }
-
-    pub fn close_settings(&mut self) {
-        if self.saving {
-            return;
-        }
-        self.stop_playback();
-        self.notice.clear();
-        self.editor = None;
-        let selected = voice(self.composer_sound());
-        if matches!(
-            selected,
-            Voice::QwenRu(..) | Voice::OpenVoice { .. } | Voice::Zonos3Mini(..)
-        ) && self.voice_ready(selected)
-        {
-            self.warm(selected);
-        }
-    }
-
-    pub fn qwen_ready_for(&self, size: QwenSize) -> bool {
-        match size {
-            QwenSize::Ru17 => self.qwen_ru_ready,
-            QwenSize::Base06 => self.qwen_compact_ready,
-        }
-    }
-
-    pub fn previewing(&self, voice: Voice) -> bool {
-        self.playback.as_ref().is_some_and(|p| p.voice == voice)
-    }
-
-    pub fn import_voice(&mut self, path: std::path::PathBuf) {
-        self.stop_playback();
-        let id = self.id();
-        let Some(editor) = &mut self.editor else {
-            return;
-        };
-        editor.importing = Some(id);
-        editor.removing = None;
-        editor.profile_message.clear();
-        let engine = Arc::clone(&self.engine);
-        let events = self.events.clone();
-        self.runtime.spawn_blocking(move || {
-            events.send(Event::SamplePrepared(
-                id,
-                profiles::prepare(&path, &engine.speech),
-            ));
-        });
-    }
-
-    pub fn audition_sample(&mut self) {
-        if self.playing() {
-            self.stop_playback();
-            return;
-        }
-        let Some(editor) = &self.editor else { return };
-        let Some(sample) = &editor.sample else { return };
-        let wav = sample.wav.clone();
-        let selected = voice(&editor.values);
-        let id = self.id();
-        self.begin_playback(id, selected, false, Some(wav), true);
-        self.pump();
-    }
-
-    pub fn add_sample(&mut self) {
-        self.stop_playback();
-        let Some(editor) = &mut self.editor else {
-            return;
-        };
-        let Some(draft) = &editor.sample else { return };
-        let sample = Sample {
-            name: draft.name.text.clone(),
-            transcript: draft.transcript.text.clone(),
-            wav: draft.wav.clone(),
-        };
-        let root = self.engine.speech.profiles_dir();
-        match profiles::save(&root, &sample) {
-            Ok(id) => {
-                self.profiles = profiles::library(&root);
-                editor.select_profile(id);
-                editor.sample = None;
-                editor.profile_message =
-                    "Голос добавлен. Нажмите «Сохранить», чтобы использовать его в разговоре."
-                        .into();
-            }
-            Err(message) => editor.profile_message = message,
-        }
-    }
-
-    pub fn remove_profile(&mut self, id: ProfileId) {
-        if self.saving {
-            return;
-        }
-        self.stop_playback();
-        let Some(editor) = &mut self.editor else {
-            return;
-        };
-        if matches!(
-            voice(&self.settings),
-            Voice::QwenRu(current, _)
-                | Voice::Zonos3Mini(current, _)
-                | Voice::OpenVoice { profile: current, .. }
-                | Voice::XVibePocketTts { speaker: XVibeVoice::Profile(current) }
-                if current == id
-        ) {
-            editor.profile_message = "Сначала выберите другой голос и сохраните настройки.".into();
-            return;
-        }
-        if editor.removing != Some(id) {
-            editor.removing = Some(id);
-            editor.profile_message.clear();
-            return;
-        }
-        editor.removing = None;
-        let root = self.engine.speech.profiles_dir();
-        match profiles::remove(&root, id) {
-            Ok(()) => {
-                self.profiles = profiles::library(&root);
-                if self.settings.qwen_ru_profile == id {
-                    self.settings.qwen_ru_profile = self.profiles[0].id;
-                }
-                if editor.values.qwen_ru_profile == id {
-                    editor.values.qwen_ru_profile = self.settings.qwen_ru_profile;
-                }
-                if self.settings.silero_voice.openvoice_profile() == Some(id) {
-                    self.settings.silero_voice = crate::settings::SileroVoice::Eugene;
-                }
-                if editor.values.silero_voice.openvoice_profile() == Some(id) {
-                    editor.values.silero_voice = self.settings.silero_voice;
-                }
-                for values in [&mut self.settings, &mut editor.values]
-                    .into_iter()
-                    .chain(self.composer_sound.as_mut())
-                {
-                    if values.xvibe_voice == XVibeVoice::Profile(id) {
-                        values.xvibe_voice = XVibeVoice::default();
-                    }
-                    if values.zonos_profile == id {
-                        values.zonos_profile = ProfileId::Eugene;
-                    }
-                }
-                if let Some(values) = &mut self.composer_sound {
-                    if values.qwen_ru_profile == id {
-                        values.qwen_ru_profile = self.settings.qwen_ru_profile;
-                    }
-                    if values.silero_voice.openvoice_profile() == Some(id) {
-                        values.silero_voice = self.settings.silero_voice;
-                    }
-                }
-                editor.profile_message =
-                    "Голос удалён из библиотеки. Исходный файл сохранён.".into();
-            }
-            Err(message) => editor.profile_message = message,
-        }
-    }
-
-    pub fn save_settings(&mut self) {
-        if self.saving || self.installing.is_some() {
-            return;
-        }
-        let Some(editor) = &mut self.editor else {
-            return;
-        };
-        let settings = editor.settings();
-        if settings.model.is_empty() {
-            editor.section = Section::Chat;
-            self.notice = "Укажите ID модели OpenCode Go.".into();
-            return;
-        }
-        let selected = voice(&settings);
-        match selected {
-            Voice::OpenVoice { profile: id, .. }
-            | Voice::Zonos3Mini(id, _)
-            | Voice::XVibePocketTts {
-                speaker: XVibeVoice::Profile(id),
-            } if !self.profiles.iter().any(|profile| profile.id == id) => {
-                self.notice = "Не найден образец выбранного голоса.".into();
-                return;
-            }
-            _ => {}
-        }
-        if let Some(kind) = self.voice_install(selected) {
-            if let Some(editor) = &mut self.editor {
-                editor.section = Section::Voice;
-            }
-            self.pending_save = Some(settings);
-            self.install(kind);
-            self.saving = true;
-        } else {
-            self.save(settings);
-        }
-    }
-
-    fn voice_install(&self, selected: Voice) -> Option<Install> {
-        match selected {
-            Voice::Vosk { .. } if !self.vosk_ready => Some(Install::Vosk),
-            Voice::OpenVoice { .. } if !self.openvoice_ready => Some(Install::OpenVoice),
-            Voice::Silero {
-                speaker, version, ..
-            } if speaker.is_rvc() && !self.rvc_ready => Some(Install::Rvc(version)),
-            Voice::Silero { version, .. } if !self.voice_ready(selected) => {
-                Some(Install::Silero(version))
-            }
-            Voice::KokoroRu { .. } if !self.kokoro_ru_ready => Some(Install::KokoroRu),
-            Voice::Piper if !self.piper_ready => Some(Install::Piper),
-            Voice::TinyVocaRu { .. } if !self.tiny_voca_ru_ready => Some(Install::TinyVocaRu),
-            Voice::XVibePocketTts { .. } if !self.xvibe_ready => Some(Install::XVibePocketTts),
-            Voice::Zonos3Mini(..) if !self.zonos_ready => Some(Install::Zonos3Mini),
-            Voice::Zonos3Mini(_, Some(_)) if !self.rvc_ready => {
-                Some(Install::Rvc(SileroVersion::V56))
-            }
-            Voice::QwenRu(_, QwenSize::Ru17) if !self.qwen_ru_ready => Some(Install::QwenRu),
-            Voice::QwenRu(_, QwenSize::Base06) if !self.qwen_compact_ready => {
-                Some(Install::QwenCompact)
-            }
-            _ => None,
-        }
-    }
-
-    fn save(&mut self, settings: Settings) {
-        self.saving = true;
-        let engine = Arc::clone(&self.engine);
-        let events = self.events.clone();
-        self.runtime.spawn_blocking(move || {
-            let result = engine
-                .store
-                .save(settings)
-                .and_then(|()| engine.store.load());
-            events.send(Event::Saved(result));
-        });
-    }
-
-    pub fn save_key(&mut self, clear: bool) {
-        if self.storing_key {
-            return;
-        }
-        let Some(editor) = &self.editor else { return };
-        let key = if clear {
-            None
-        } else {
-            let key = editor.key.expose_secret(|key| key.trim().to_owned());
-            if key.is_empty() {
-                return;
-            }
-            Some(key)
-        };
-        self.storing_key = true;
-        let engine = Arc::clone(&self.engine);
-        let events = self.events.clone();
-        self.runtime.spawn_blocking(move || {
-            let result = engine
-                .store
-                .set_key(key)
-                .map(|()| engine.store.key_source());
-            events.send(Event::Key(result));
-        });
-    }
-
-    pub fn check_go(&mut self) {
-        if self.checking || self.key_source == KeySource::Missing {
-            return;
-        }
-        self.checking = true;
-        let engine = Arc::clone(&self.engine);
-        let events = self.events.clone();
-        self.runtime.spawn(async move {
-            events.send(Event::Usage(engine.usage().await));
-        });
-    }
-
-    pub fn fetch_models(&mut self) {
-        if self.fetching_models {
-            return;
-        }
-        self.fetching_models = true;
-        let engine = Arc::clone(&self.engine);
-        let events = self.events.clone();
-        self.runtime.spawn(async move {
-            events.send(Event::Models(engine.models().await));
-        });
-    }
-
     pub fn install(&mut self, kind: Install) {
-        if self.installing.is_some() {
+        if self.installation.as_ref().is_some_and(Installation::active) {
             return;
         }
-        self.installing = Some(kind);
-        self.progress = "Подготавливаем установку…".into();
-        self.notice.clear();
+        self.installation = Some(Installation {
+            kind,
+            status: InstallStatus::Preparing,
+        });
         let engine = Arc::clone(&self.engine);
         let events = self.events.clone();
         self.runtime.spawn_blocking(move || {
@@ -1142,11 +579,8 @@ impl State {
         self.notice.clear();
         let reply = self.start_reply(text, live);
         let id = reply.id;
-        let selected = reply.voice;
         self.reply = Some(reply);
-        if live || self.settings.auto_speak {
-            self.begin_playback(id, selected, live, None, true);
-        }
+        self.begin_playback(id, live);
     }
 
     fn start_reply(&mut self, text: String, live: bool) -> Reply {
@@ -1167,35 +601,25 @@ impl State {
             role: Role::User,
             content: text.clone(),
         });
-        let settings = reply_settings(&self.settings, self.composer_sound(), live);
-        let voice = voice(&settings);
-        let hints = SpeechHints {
-            stress: settings.use_silero_stress(),
-            focus: settings.use_silero_focus(),
-        };
         let task = self.engine.reply(
             self.runtime.handle(),
             self.events.clone(),
             id,
             self.chat().id,
-            settings,
+            self.instructions.system_prompt(live),
             history,
         );
         Reply {
             id,
             content: text,
             partial: String::new(),
-            hints,
-            voice,
             live,
             task,
         }
     }
 
     fn start_early(&mut self, id: u32, pause: PauseHint, text: String) {
-        if !self.settings.fast_chat()
-            || !self.settings.early_replies
-            || !pause.ready()
+        if !pause.ready()
             || self.playback.is_some()
             || self.reply.is_some()
             || text.trim().is_empty()
@@ -1221,18 +645,10 @@ impl State {
     fn promote_early(&mut self, early: EarlyReply) {
         self.notice.clear();
         let id = early.reply.id;
-        let mut reply = early.reply;
-        let buffered = std::mem::take(&mut reply.partial);
-        let voice = reply.voice;
-        self.reply = Some(reply);
-        self.begin_playback(id, voice, true, None, true);
+        self.reply = Some(early.reply);
+        self.begin_playback(id, true);
         if let Some(answer) = early.completed {
             self.finish_reply(id, Ok(answer));
-        } else {
-            self.enqueue(id, &buffered, false);
-            if let Some(reply) = &mut self.reply {
-                reply.partial = buffered;
-            }
         }
     }
 
@@ -1251,17 +667,13 @@ impl State {
         match result {
             Ok(answer) => {
                 self.last_go_activity = Some(Instant::now());
-                if let Some(suffix) = answer.strip_prefix(&reply.partial) {
-                    self.enqueue(id, suffix, true);
-                } else {
-                    self.enqueue(id, "", true);
-                }
+                self.queue_speech(id, &answer);
                 self.save_reply(reply, answer);
             }
             Err(error) => {
                 let partial = reply.partial.clone();
+                self.queue_speech(id, &partial);
                 self.save_reply(reply, partial);
-                self.enqueue(id, "", true);
                 self.notice = error;
             }
         }
@@ -1275,138 +687,51 @@ impl State {
             return;
         }
         self.chat_mut().messages.extend([
-            ChatMessage::new(Role::User, reply.content, SpeechHints::default()),
-            ChatMessage::new(Role::Assistant, text.trim().into(), reply.hints),
+            ChatMessage {
+                role: Role::User,
+                content: reply.content,
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                content: text.trim().into(),
+            },
         ]);
         if reply.live {
             self.accept_live();
         }
     }
 
-    pub fn replay(&mut self, text: &str, selected: Voice) {
-        self.replay_voice(text, selected, true);
-    }
-
-    pub fn compare_zonos_passage(&mut self, text: &str, profile: ProfileId, whole: bool) {
-        let rvc = self.editor.as_ref().and_then(|e| e.values.zonos_rvc());
-        let selected = Voice::Zonos3Mini(profile, rvc);
+    pub fn replay_message(&mut self, index: usize) {
         if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
             return;
         }
-        let id = self.id();
-        self.begin_playback(id, selected, false, None, false);
-        if let Some(audio) = self.playback.as_mut().filter(|audio| audio.id == id) {
-            audio.replay = true;
-            audio.zonos_whole_reply = whole;
-        }
-        self.enqueue(id, text, true);
-        self.pump();
-    }
-
-    pub fn compare_zonos_stress(&mut self, profile: ProfileId, stress: bool) {
-        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
+        let Some(message) = self.chat().messages.get(index) else {
             return;
-        }
-        let id = self.id();
-        let rvc = self.editor.as_ref().and_then(|e| e.values.zonos_rvc());
-        let selected = Voice::Zonos3Mini(profile, rvc);
-        self.begin_playback(id, selected, false, None, false);
-        if let Some(audio) = self.playback.as_mut().filter(|audio| audio.id == id) {
-            audio.replay = true;
-            audio.zonos_stress = stress;
-        }
-        self.enqueue(id, "Привет! Всё нормально, я на связи. Вчера мы гуляли у моря и увидели старый замок. А у тебя как дела?", true);
-        self.pump();
-    }
-
-    pub fn compare_xvibe_stress(&mut self, speaker: XVibeVoice, stress: bool) {
-        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
-            return;
-        }
-        let id = self.id();
-        self.begin_playback(id, Voice::XVibePocketTts { speaker }, false, None, false);
-        if let Some(audio) = self.playback.as_mut().filter(|audio| audio.id == id) {
-            audio.replay = true;
-            audio.xvibe_stress = stress;
-        }
-        self.enqueue(id, "Привет! Всё нормально, я на связи. Вчера мы гуляли у моря и увидели старый замок. А у тебя как дела?", true);
-        self.pump();
-    }
-
-    pub fn replay_message(&mut self, index: usize, comparison: bool) {
-        let selected = if comparison {
-            voice(self.composer_sound())
-        } else {
-            voice(&self.settings)
         };
-        if let Some(message) = self.chat().messages.get(index) {
-            let text = message.replay_text(selected).to_owned();
-            self.replay_voice(&text, selected, !comparison);
-            if let Some(playback) = self.playback.as_mut().filter(|p| p.replay) {
-                playback.message = Some((index, comparison));
-            }
-        }
-    }
-
-    fn replay_voice(&mut self, text: &str, selected: Voice, english_fallback: bool) {
-        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
-            return;
-        }
+        let text = message.content.clone();
         let id = self.id();
-        self.begin_playback(id, selected, false, None, english_fallback);
+        self.begin_playback(id, false);
         if let Some(audio) = self.playback.as_mut() {
-            audio.replay = true;
+            audio.message = Some(index);
         }
-        self.enqueue(id, text, true);
+        self.queue_speech(id, &text);
         self.pump();
     }
 
-    fn begin_playback(
-        &mut self,
-        id: u32,
-        selected: Voice,
-        live: bool,
-        sample: Option<Vec<u8>>,
-        english_fallback: bool,
-    ) {
+    fn begin_playback(&mut self, id: u32, live: bool) {
         self.stop_playback();
-        let can_speak = self.voice_ready(selected) || (english_fallback && self.kokoro_ready);
-        if sample.is_none() && !can_speak {
+        if !self.zonos_ready {
             return;
         }
-        let preview = sample.is_some();
         self.playback = Some(Playback {
             id,
-            voice: selected,
             live,
             cancelled: Arc::new(AtomicBool::new(false)),
-            replay: false,
             message: None,
-            english_fallback,
-            sentences: match selected {
-                Voice::QwenRu(..) | Voice::Silero { .. } | Voice::OpenVoice { .. } => {
-                    Sentences::conversational()
-                }
-                Voice::Vosk { .. } | Voice::Kokoro if live => Sentences::live(),
-                _ => Sentences::default(),
-            },
-            queue: VecDeque::new(),
-            reply_chars: 0,
-            zonos_whole_reply: self.settings.zonos_whole_reply,
-            xvibe_stress: true,
-            zonos_stress: self
-                .editor
-                .as_ref()
-                .map_or(self.composer_sound().zonos_stress, |editor| {
-                    editor.values.zonos_stress
-                }),
-            ready: sample.into_iter().map(Prepared::Wav).collect(),
-            waiting_for_context: false,
-            synthesizing: false,
+            text: None,
             dispatching: false,
-            active: None,
-            clip: 0,
-            closed: preview,
+            active: false,
+            closed: false,
         });
         if live {
             #[cfg(target_os = "macos")]
@@ -1417,75 +742,36 @@ impl State {
                 self.stop_live();
                 self.notice = error;
             }
-        } else if !preview && english_fallback {
-            self.warm_playback(selected);
         }
     }
 
-    fn warm_playback(&self, voice: Voice) {
-        if self.voice_ready(voice) {
-            self.warm(voice);
-        }
-        if self.kokoro_ready && voice != Voice::Kokoro {
-            self.warm(Voice::Kokoro);
-        }
-    }
-
-    pub fn warm(&self, voice: Voice) {
+    fn warm_voice(&self) {
         let engine = Arc::clone(&self.engine);
-        let stress = self
-            .editor
-            .as_ref()
-            .map_or(self.settings.zonos_stress, |editor| {
-                editor.values.zonos_stress
-            });
         self.runtime.spawn_blocking(move || {
-            let _ = engine.speech.warm_voice(voice);
-            if stress && matches!(voice, Voice::Zonos3Mini(..)) {
-                let _ = engine.speech.warm_zonos_accent();
-            }
+            let _ = engine.speech.warm_voice();
         });
     }
 
-    fn enqueue(&mut self, id: u32, text: &str, final_delta: bool) {
-        if self.playback.as_ref().is_some_and(|p| p.id == id && p.live) {
-            if let Some(live) = &mut self.live {
-                live.echo_text.push_str(text);
-                if live.echo_text.len() > 32000 {
-                    let start = live
-                        .echo_text
-                        .floor_char_boundary(live.echo_text.len() - 16000);
-                    live.echo_text.drain(..start);
-                }
+    fn queue_speech(&mut self, id: u32, text: &str) {
+        let Some(audio) = self.playback.as_mut().filter(|audio| audio.id == id) else {
+            return;
+        };
+        let spoken = spoken_text(text);
+        if audio.live
+            && let Some(live) = &mut self.live
+        {
+            live.echo_text.push_str(&spoken);
+            if live.echo_text.len() > 32000 {
+                let start = live
+                    .echo_text
+                    .floor_char_boundary(live.echo_text.len() - 16000);
+                live.echo_text.drain(..start);
             }
         }
-        if let Some(audio) = self
-            .playback
-            .as_mut()
-            .filter(|audio| audio.id == id && !audio.closed)
-        {
-            let opening = matches!(audio.voice, Voice::QwenRu(..))
-                && audio.clip == 0
-                && !audio.synthesizing
-                && audio.ready.is_empty()
-                && audio.queue.is_empty();
-            let followup =
-                audio.natural_followup() && audio.queue.is_empty() && audio.ready.is_empty();
-            audio.queue.extend(audio.sentences.push(text, final_delta));
-            audio.reply_chars += text.chars().count();
-            audio.closed = final_delta;
-            if !final_delta
-                && audio.queue.len() == 1
-                && (opening || (followup && audio.queue[0].chars().count() < 90))
-            {
-                audio.waiting_for_context = true;
-                let events = self.events.clone();
-                let clip = audio.clip;
-                self.runtime.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(if opening { 40 } else { 110 })).await;
-                    events.send(Event::ContextReady(id, clip));
-                });
-            }
+        if spoken.is_empty() {
+            audio.closed = true;
+        } else {
+            audio.text = Some(spoken);
         }
     }
 
@@ -1520,20 +806,25 @@ impl State {
         {
             return;
         }
-
-        if audio.active.is_none() && !audio.dispatching && !audio.ready.is_empty() {
-            audio.clip += 1;
-            let clip = audio.clip;
+        if let Some(text) = audio.text.take() {
             let id = audio.id;
-            let live = audio.live;
-            // Keep a second decoder block in reserve for manual replay.
-            // Live and automatic answers still start with the first block.
-            let buffer_replay = audio.replay && matches!(audio.voice, Voice::QwenRu(..));
-            let cancelled = Arc::clone(&audio.cancelled);
-            let prepared = audio.ready.pop_front().unwrap();
+            let (sender, parts) = mpsc::channel();
             let engine = Arc::clone(&self.engine);
             let events = self.events.clone();
-            audio.active = Some(clip);
+            let cancelled = Arc::clone(&audio.cancelled);
+            self.runtime.spawn_blocking(move || {
+                let result = engine.speech.stream_voice(&text, |pcm| {
+                    !cancelled.load(Ordering::Acquire) && sender.send(pcm).is_ok()
+                });
+                drop(sender);
+                events.send(Event::Synthesized(id, result));
+            });
+
+            let engine = Arc::clone(&self.engine);
+            let events = self.events.clone();
+            let cancelled = Arc::clone(&audio.cancelled);
+            let live = audio.live;
+            audio.active = true;
             audio.dispatching = true;
             self.runtime.spawn_blocking(move || {
                 if cancelled.load(Ordering::Acquire) {
@@ -1541,13 +832,7 @@ impl State {
                 }
                 #[cfg(target_os = "macos")]
                 if live {
-                    let result = match prepared {
-                        Prepared::Stream(rate, parts) => {
-                            engine.voice_io.stream(id, clip, rate, parts)
-                        }
-                        Prepared::Wav(wav) => engine.voice_io.queue(id, clip, wav),
-                    }
-                    .and_then(|queued| {
+                    let result = engine.voice_io.stream(id, 1, parts).and_then(|queued| {
                         queued
                             .then_some(())
                             .ok_or_else(|| "Воспроизведение остановлено.".to_owned())
@@ -1556,79 +841,13 @@ impl State {
                     return;
                 }
                 let _ = (engine, live);
-                match prepared {
-                    Prepared::Stream(rate, parts) => {
-                        play_stream(rate, parts, &cancelled, id, clip, &events, buffer_replay);
-                    }
-                    Prepared::Wav(wav) => play_clip(&wav, &cancelled, id, clip, &events),
-                }
+                play_stream(PCM_RATE, parts, &cancelled, id, 1, &events);
             });
-        }
-
-        // Use the time left in a long passage to prepare the one after a
-        // short clip too. Keep the queue bounded for interrupted replies.
-        let ahead = if matches!(audio.voice, Voice::QwenRu(..)) {
-            2
-        } else {
-            1
-        };
-        if audio.ready.len() < ahead && !audio.synthesizing {
-            let english_ready = audio.english_fallback && self.kokoro_ready;
-            let next = audio.next_text(english_ready);
-            if let Some(text) = next {
-                audio.waiting_for_context = false;
-                let engine = Arc::clone(&self.engine);
-                let events = self.events.clone();
-                let id = audio.id;
-                let voice = if english_ready && is_english_text(&text) {
-                    Voice::Kokoro
-                } else {
-                    audio.voice
-                };
-                let cancelled = Arc::clone(&audio.cancelled);
-                let opening = audio.clip == 0 && audio.ready.is_empty();
-                let zonos_stress = audio.zonos_stress;
-                let xvibe_stress = audio.xvibe_stress;
-                audio.synthesizing = true;
-                self.runtime.spawn_blocking(move || {
-                    if cancelled.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let result = if voice.streams() {
-                        let (sender, receiver) = mpsc::channel();
-                        // Open the output while the worker decodes the first samples.
-                        if !events.send(Event::StreamStarted(id, voice.output_rate(), receiver)) {
-                            return;
-                        }
-                        engine
-                            .speech
-                            .stream_voice_report(
-                                voice,
-                                &text,
-                                opening,
-                                zonos_stress,
-                                xvibe_stress,
-                                |pcm| {
-                                    !cancelled.load(Ordering::Acquire) && sender.send(pcm).is_ok()
-                                },
-                                |_| {},
-                            )
-                            .map(|()| None)
-                    } else {
-                        engine.speech.synthesize(&text, voice, opening).map(Some)
-                    };
-                    events.send(Event::Synthesized(id, result));
-                });
-            } else if audio.closed
-                && audio.ready.is_empty()
-                && audio.active.is_none()
-                && !audio.dispatching
-            {
-                let live = audio.live;
-                self.stop_playback();
-                if live {
-                    self.accept_live();
-                }
+        } else if audio.closed && !audio.active {
+            let live = audio.live;
+            self.stop_playback();
+            if live {
+                self.accept_live();
             }
         }
     }
@@ -1669,10 +888,9 @@ impl State {
     // Hide DNS and TLS setup behind microphone startup or speech after a long pause.
     // Never block a real request on this best-effort connection.
     fn prepare_live_connection(&mut self) {
-        if !self.settings.fast_chat()
-            || self
-                .last_go_activity
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        if self
+            .last_go_activity
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
         {
             return;
         }
@@ -1693,11 +911,11 @@ impl State {
         self.notice.clear();
         let id = self.id();
         self.prepare_live_connection();
-        let quick = self.settings.fast_chat();
+        let quick = true;
         let live = Live::new(id);
         let mic_level = live.mic_level.clone();
         self.live = Some(live);
-        self.warm_playback(voice(self.composer_sound()));
+        self.warm_voice();
         let engine = Arc::clone(&self.engine);
         let events = self.events.clone();
         self.runtime.spawn_blocking(move || {
@@ -1768,16 +986,13 @@ impl State {
             }
             Recording::Recognizing => return "Распознаём запись…".into(),
         }
-        if self.installing.is_some() {
-            return self.progress.clone();
-        }
         if let Some(live) = &self.live {
             return match live.phase {
                 LivePhase::Starting => "Включаем микрофон…",
                 LivePhase::Stopping => "Выключаем микрофон…",
                 LivePhase::Active if live.talking => "Слушаю вашу реплику…",
                 LivePhase::Active if live.pending > 0 => "Распознаём вашу реплику…",
-                LivePhase::Active if self.playback.as_ref().is_some_and(|p| p.active.is_some()) => {
+                LivePhase::Active if self.playback.as_ref().is_some_and(|p| p.active) => {
                     "Говорю. Микрофон на паузе."
                 }
                 LivePhase::Active if self.playing() => "Готовлю ответ. Микрофон на паузе.",
@@ -1812,171 +1027,55 @@ impl State {
 
     fn handle(&mut self, event: Event, tx: &mut Tx) {
         match event {
-            Event::Models(result) => {
-                self.fetching_models = false;
-                match result {
-                    Ok(models) => self.models = models,
-                    Err(error) => self.notice = error,
-                }
-            }
-            Event::Usage(result) => {
-                self.checking = false;
-                self.notice = result.map_or_else(
-                    |error| error,
-                    |result| {
-                        format!(
-                            "Использование OpenCode Go · 5 часов {}% · неделя {}% · месяц {}%",
-                            result.usage.rolling.percent,
-                            result.usage.weekly.percent,
-                            result.usage.monthly.percent
-                        )
-                    },
-                );
-            }
             Event::KeySource(source) => {
                 if self.loading_key {
                     self.key_source = source;
                 }
                 self.loading_key = false;
             }
-            Event::Key(result) => {
-                self.loading_key = false;
-                self.storing_key = false;
+            Event::KeySaved(result) => {
+                self.key_saving = false;
                 match result {
                     Ok(source) => {
+                        self.loading_key = false;
                         self.key_source = source;
-                        if let Some(editor) = &mut self.editor {
-                            editor.key = SecretInput::default();
-                        }
-                        self.notice = "Источник ключа обновлён.".into();
-                    }
-                    Err(error) => self.notice = error,
-                }
-            }
-            Event::SamplePrepared(id, result) => {
-                if let Some(editor) = self.editor.as_mut().filter(|e| e.importing == Some(id)) {
-                    editor.importing = None;
-                    match result {
-                        Ok(sample) => {
-                            editor.sample = Some(SampleEditor {
-                                name: TextEdit::new(sample.name),
-                                transcript: TextEdit::new(sample.transcript),
-                                wav: sample.wav,
-                            });
-                        }
-                        Err(message) => editor.profile_message = message,
-                    }
-                }
-            }
-            Event::Saved(result) => {
-                self.saving = false;
-                match result {
-                    Ok(settings) => {
-                        if voice(&settings) != voice(&self.settings) {
-                            self.composer_sound = None;
-                        }
-                        self.settings = settings;
-                        self.close_settings();
-                        let selected = voice(self.composer_sound());
-                        if !matches!(
-                            selected,
-                            Voice::QwenRu(..) | Voice::OpenVoice { .. } | Voice::Zonos3Mini(..)
-                        ) && self.voice_ready(selected)
-                        {
-                            self.warm(selected);
-                        }
-                    }
-                    Err(error) => self.notice = error,
-                }
-            }
-            Event::InstallProgress(kind, progress) if self.installing == Some(kind) => {
-                let label = match progress.stage.as_str() {
-                    "gigaam" => "Скачиваем GigaAM RU",
-                    "gigaam_check" => "Проверяем распознавание речи",
-                    "vosk" => "Скачиваем Vosk TTS",
-                    "silero" => "Скачиваем Silero TTS",
-                    "rvc" => "Скачиваем три голоса и модели RVC",
-                    "rvc_check" => "Проверяем голоса RVC",
-                    "openvoice" => "Скачиваем OpenVoice",
-                    "openvoice_check" => "Проверяем перенос тембра",
-                    "kokoro" => "Скачиваем Kokoro",
-                    "piper" => "Скачиваем Piper TTS",
-                    "tiny-voca-ru" => "Скачиваем tiny-voca-ru",
-                    "xvibe-pocket-tts" => "Скачиваем xVibePocketTTS",
-                    "zonos3-mini" => "Скачиваем ZONOS3-Mini",
-                    "zonos3-mini_check" => "Проверяем голос из записи",
-                    "kokoro-ru" => "Скачиваем Kokoro RU и RUAccent",
-                    "ruaccent" => "Скачиваем словари и модели ударений",
-                    "qwen-compact" => "Скачиваем Qwen Base 0.6B",
-                    "qwen-compact_check" => "Проверяем голос из записи",
-                    "qwen-ru" => "Скачиваем Qwen RU и RUAccent",
-                    "qwen-ru_check" => "Проверяем голос из записи",
-                    "kokoro-ru_check" => "Проверяем голоса Kokoro RU",
-                    "unpack" => "Распаковываем модель",
-                    "silero_check" => "Проверяем голос Silero",
-                    "kokoro_check" => "Проверяем голос Kokoro",
-                    "piper_check" => "Проверяем голос Piper TTS",
-                    "tiny-voca-ru_check" => "Проверяем оба голоса tiny-voca-ru",
-                    "xvibe-pocket-tts_check" => "Проверяем поток xVibePocketTTS",
-                    "ready" => "Модели установлены",
-                    _ => "Устанавливаем голосовые библиотеки",
-                };
-                self.progress = progress
-                    .percent
-                    .map_or_else(|| format!("{label}…"), |p| format!("{label} · {p}%"));
-            }
-            Event::Installed(kind, result) if self.installing == Some(kind) => {
-                self.installing = None;
-                match result {
-                    Ok(()) => {
-                        self.gigaam_ready = self.engine.speech.gigaam_ready();
-                        self.vosk_ready = self.engine.speech.vosk_ready();
-                        self.silero_ready = self.engine.speech.silero_ready(SileroVersion::V56);
-                        self.silero_v4_ready = self.engine.speech.silero_ready(SileroVersion::V4);
-                        self.rvc_ready = self.engine.speech.rvc_ready();
-                        self.openvoice_ready = self.engine.speech.openvoice_ready();
-                        self.kokoro_ready = self.engine.speech.kokoro_ready();
-                        self.piper_ready = self.engine.speech.piper_ready();
-                        self.tiny_voca_ru_ready = self.engine.speech.tiny_voca_ru_ready();
-                        self.xvibe_ready = self.engine.speech.xvibe_ready();
-                        self.zonos_ready = self.engine.speech.zonos_ready();
-                        self.kokoro_ru_ready = self.engine.speech.kokoro_ru_ready();
-                        self.qwen_ru_ready = self.engine.speech.qwen_ru_ready(QwenSize::Ru17);
-                        self.qwen_compact_ready =
-                            self.engine.speech.qwen_ru_ready(QwenSize::Base06);
-                        if kind == Install::Kokoro && self.kokoro_ready {
-                            self.warm(Voice::Kokoro);
-                        }
-                        self.notice = MODELS_INSTALLED.into();
-                        if let Some(settings) = self.pending_save.take() {
-                            if kind == Install::Zonos3Mini
-                                && matches!(voice(&settings), Voice::Zonos3Mini(_, Some(_)))
-                                && !self.rvc_ready
-                            {
-                                self.pending_save = Some(settings);
-                                self.install(Install::Rvc(SileroVersion::V56));
-                            } else {
-                                self.save(settings);
-                            }
-                        } else if cfg!(windows)
-                            && kind == Install::GigaAm
-                            && matches!(voice(&self.settings), Voice::Vosk { .. })
-                            && !self.vosk_ready
-                        {
-                            self.install(Install::Vosk);
+                        if let Some(editor) = &mut self.instructions_editor {
+                            editor.key = SecretInput::empty();
+                            editor.key_error.clear();
                         }
                     }
                     Err(error) => {
-                        self.pending_save = None;
-                        self.saving = false;
-                        self.notice = error;
+                        if let Some(editor) = &mut self.instructions_editor {
+                            editor.key_error = error;
+                        } else {
+                            self.notice = error;
+                        }
                     }
+                }
+            }
+            Event::InstallProgress(kind, progress) => {
+                if let Some(installation) = self
+                    .installation
+                    .as_mut()
+                    .filter(|item| item.kind == kind && item.active())
+                {
+                    installation.status = InstallStatus::Working(progress);
+                }
+            }
+            Event::Installed(kind, result) => {
+                if let Some(installation) = self
+                    .installation
+                    .as_mut()
+                    .filter(|item| item.kind == kind && item.active())
+                {
+                    self.gigaam_ready = self.engine.speech.gigaam_ready();
+                    self.zonos_ready = self.engine.speech.zonos_ready();
+                    installation.status = InstallStatus::Finished(result);
                 }
             }
             Event::Delta(id, text) => {
                 if let Some(reply) = self.reply.as_mut().filter(|reply| reply.id == id) {
                     reply.partial.push_str(&text);
-                    self.enqueue(id, &text, false);
                 } else if let Some(early) = self
                     .live
                     .as_mut()
@@ -1998,37 +1097,10 @@ impl State {
                     self.finish_reply(id, result);
                 }
             }
-            Event::ContextReady(id, clip) => {
-                if let Some(audio) = self
-                    .playback
-                    .as_mut()
-                    .filter(|p| p.id == id && p.clip == clip)
-                {
-                    audio.waiting_for_context = false;
-                }
-            }
-            Event::StreamStarted(id, rate, parts) => {
+            Event::Synthesized(id, result) => {
                 if let Some(audio) = self.playback.as_mut().filter(|p| p.id == id) {
-                    audio.ready.push_back(Prepared::Stream(rate, parts));
-                }
-            }
-            Event::Synthesized(id, result)
-                if self.playback.as_ref().is_some_and(|p| p.id == id) =>
-            {
-                match result {
-                    Ok(wav) => {
-                        let audio = self.playback.as_mut().unwrap();
-                        audio.synthesizing = false;
-                        if let Some(wav) = wav {
-                            audio.ready.push_back(Prepared::Wav(wav));
-                        }
-                    }
-                    Err(error) => {
-                        // Let the current clip and any already prepared audio finish.
-                        let audio = self.playback.as_mut().unwrap();
-                        audio.synthesizing = false;
-                        audio.queue.clear();
-                        audio.closed = true;
+                    audio.closed = true;
+                    if let Err(error) = result {
                         self.notice = error;
                     }
                 }
@@ -2048,13 +1120,9 @@ impl State {
                     }
                 }
             }
-            Event::Played(id, clip) => {
-                if let Some(audio) = self
-                    .playback
-                    .as_mut()
-                    .filter(|p| p.id == id && p.active == Some(clip))
-                {
-                    audio.active = None;
+            Event::Played(id, 1) => {
+                if let Some(audio) = self.playback.as_mut().filter(|p| p.id == id && p.active) {
+                    audio.active = false;
                     audio.dispatching = false;
                 }
             }
@@ -2113,13 +1181,6 @@ impl State {
                     live.talking = true;
                     live.pending += 1;
                     self.prepare_live_connection();
-                    if self.settings.fast_chat() {
-                        if let Voice::QwenRu(profile, size) = voice(self.composer_sound()) {
-                            let engine = Arc::clone(&self.engine);
-                            self.runtime
-                                .spawn_blocking(move || engine.speech.prepare_turn(profile, size));
-                        }
-                    }
                 }
             }
             Event::Recognizing(id) => {
@@ -2226,18 +1287,28 @@ impl State {
         }
     }
 
+    #[cfg(any(test, feature = "ui-checks"))]
     pub fn example(&mut self) {
         self.chat_mut().messages = vec![
-            ChatMessage { spoken: None, role: Role::User, content: "Что такое живой разговор?".into() },
-            ChatMessage { spoken: None, role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЧтобы задать следующий вопрос, начните говорить.".into() },
-            ChatMessage { spoken: None, role: Role::User, content: "Тогда расскажи про локальные голоса.".into() },
+            ChatMessage { role: Role::User, content: "Что такое живой разговор?".into() },
+            ChatMessage { role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЧтобы задать следующий вопрос, начните говорить.".into() },
+            ChatMessage { role: Role::User, content: "Расскажи, как работает распознавание речи.".into() },
         ];
-        self.chat_mut().draft = TextEdit::new("Как выбрать голос для разговора?");
+        self.chat_mut().draft = TextEdit::new("Что ещё умеет Эфир?");
         self.key_source = KeySource::File;
         self.loading_key = false;
         self.gigaam_ready = true;
-        self.vosk_ready = true;
-        self.silero_ready = true;
+        self.zonos_ready = true;
+    }
+
+    #[cfg(feature = "ui-checks")]
+    pub fn example_installation(&mut self) {
+        self.example();
+        self.zonos_ready = false;
+        self.installation = Some(Installation {
+            kind: Install::Zonos3Mini,
+            status: InstallStatus::Working(Progress::Downloading(42)),
+        });
     }
 
     #[cfg(feature = "ui-checks")]
@@ -2253,11 +1324,10 @@ impl State {
     #[cfg(feature = "ui-checks")]
     pub fn example_live_reply(&mut self) {
         self.example_live(LivePhase::Active, false);
-        self.begin_playback(1, Voice::Kokoro, false, Some(Vec::new()), false);
+        self.begin_playback(1, false);
         if let Some(audio) = &mut self.playback {
-            audio.ready.clear();
             audio.live = true;
-            audio.active = Some(1);
+            audio.active = true;
         }
     }
 }
@@ -2269,12 +1339,11 @@ fn play_stream(
     id: u32,
     clip: u32,
     events: &Events,
-    buffer_replay: bool,
 ) {
     let result = AudioOutput::open(AudioOutputSpec::new(SampleFormat::I16, rate, 1))
         .map_err(|error| error.to_string())
         .and_then(|output| {
-            feed_stream(&output, parts, cancelled, buffer_replay, || {
+            feed_stream(&output, parts, cancelled, || {
                 events.send(Event::Playing(id, Ok(())));
             })
         });
@@ -2295,14 +1364,8 @@ fn feed_stream(
     output: &AudioOutput,
     parts: mpsc::Receiver<Vec<u8>>,
     cancelled: &AtomicBool,
-    buffer_replay: bool,
     started: impl FnOnce(),
 ) -> Result<(), String> {
-    let threshold = if buffer_replay {
-        (output.sample_rate() as usize / 4).min(output.capacity_frames()) * 2
-    } else {
-        1
-    };
     let tick = Duration::from_millis(10);
     let mut buffered_bytes = 0;
     let mut started = Some(started);
@@ -2340,7 +1403,7 @@ fn feed_stream(
                 Ok(count) => {
                     pcm = &pcm[count..];
                     buffered_bytes += count;
-                    if buffered_bytes >= threshold
+                    if buffered_bytes > 0
                         && let Some(notify) = started.take()
                     {
                         output.play();
@@ -2354,38 +1417,6 @@ fn feed_stream(
     output.pause();
     output.flush();
     Ok(())
-}
-
-fn play_clip(wav: &[u8], cancelled: &AtomicBool, id: u32, clip: u32, events: &Events) {
-    let player = AudioClip::from_wav_bytes(wav)
-        .map_err(|error| error.to_string())
-        .and_then(|clip| AudioClipPlayer::open(clip).map_err(|error| error.to_string()));
-    match player {
-        Ok(player) if !cancelled.load(Ordering::Acquire) => {
-            player.play();
-            events.send(Event::Playing(id, Ok(())));
-            loop {
-                if cancelled.load(Ordering::Acquire) {
-                    player.stop();
-                    return;
-                }
-                match player.state() {
-                    AudioOutputState::Ended => break,
-                    AudioOutputState::DeviceLost(error) => {
-                        events.send(Event::Playing(id, Err(error)));
-                        return;
-                    }
-                    _ => {}
-                }
-                std::thread::sleep(Duration::from_millis(12));
-            }
-            events.send(Event::Played(id, clip));
-        }
-        Ok(_) => (),
-        Err(error) => {
-            events.send(Event::Playing(id, Err(error)));
-        }
-    }
 }
 
 impl Drop for State {
@@ -2405,8 +1436,131 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_panel_takes_the_composers_place_without_resizing_the_transcript() {
-        for size in [(980.0, 740.0), (490.0, 560.0)] {
+    fn model_installation_shows_download_progress_and_result() {
+        let mut state = State::new();
+        state.example();
+        state.installation = Some(Installation {
+            kind: Install::GigaAm,
+            status: InstallStatus::Preparing,
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            (390.0, 560.0),
+            rune::Env::new(true, 1.0),
+        );
+        let visible_text = |rt: &rune::Runtime<State>, expected: &str| {
+            rt.elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some(expected))
+        };
+        rt.frame(1.0 / 60.0);
+        assert!(visible_text(&rt, "Подготовка к загрузке…"));
+        rt.update(|s, tx| {
+            s.handle(
+                Event::InstallProgress(Install::GigaAm, Progress::Downloading(42)),
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("model-progress").is_some());
+        assert!(visible_text(&rt, "42%"));
+        rt.update(|s, tx| {
+            s.handle(
+                Event::InstallProgress(Install::GigaAm, Progress::Checking),
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(visible_text(&rt, "Проверка модели…"));
+        rt.update(|s, tx| {
+            s.handle(
+                Event::Installed(Install::GigaAm, Err("Связь прервалась.".into())),
+                tx,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("model-progress").is_none());
+        assert!(visible_text(&rt, "Связь прервалась."));
+    }
+
+    #[test]
+    fn saving_a_go_key_updates_connection_and_clears_the_secret_field() {
+        let mut state = State::new();
+        state.example();
+        state.key_source = KeySource::Missing;
+        state.loading_key = true;
+        state.open_instructions();
+        state.instructions_editor.as_mut().unwrap().key = SecretInput::new("example-key");
+        state.key_saving = true;
+        let mut tx = Tx::default();
+        state.handle(Event::KeySaved(Ok(KeySource::Keychain)), &mut tx);
+        state.handle(Event::KeySource(KeySource::Missing), &mut tx);
+        assert!(state.can_send());
+        assert!(!state.key_saving);
+        assert!(state.instructions_editor.as_ref().unwrap().key.is_empty());
+    }
+
+    #[test]
+    fn instruction_dialog_saves_style_and_context_for_later_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model-instructions.json");
+        let mut state = State::new();
+        Arc::get_mut(&mut state.engine).unwrap().instructions_path = path.clone();
+        state.instructions = Instructions::load(&path).unwrap();
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            (390.0, 560.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        let click = |rt: &mut rune::Runtime<State>, key| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+        };
+        click(&mut rt, "open-instructions");
+        let screen = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("instructions-screen"))
+            .expect("full-window instructions");
+        assert_eq!(screen.rect, [0.0, 0.0, 390.0, 560.0]);
+        assert!(rt.find("general-instructions").is_some());
+        assert!(rt.find("company-context").is_some());
+        rt.update(|s, _| {
+            let editor = s.instructions_editor.as_mut().unwrap();
+            editor.general = TextEdit::new("Используй простой язык.");
+            editor.live = TextEdit::new("Говори спокойно.");
+            editor.context = TextEdit::new("Компания выпускает маяки.");
+            assert_eq!(s.instructions, Instructions::default());
+        });
+        click(&mut rt, "save-instructions");
+        let saved = Instructions::load(&path).unwrap();
+        assert_eq!(
+            saved.system_prompt(false),
+            "Используй простой язык.\n\nДополнительная информация:\nКомпания выпускает маяки."
+        );
+        assert_eq!(
+            saved.system_prompt(true),
+            "Используй простой язык.\n\nГовори спокойно.\n\nДополнительная информация:\nКомпания выпускает маяки."
+        );
+        rt.update(|s, _| {
+            assert_eq!(s.instructions, saved);
+            assert!(s.instructions_editor.is_none());
+        });
+    }
+
+    #[test]
+    fn live_wave_fills_the_lower_half_of_the_chat() {
+        for size in [(980.0, 740.0), (390.0, 560.0)] {
             let mut state = State::new();
             state.example();
             let draft = state.chat().draft.text.clone();
@@ -2426,8 +1580,18 @@ mod tests {
                 s.live = Some(Live::new(0));
             });
             rt.frame(1.0 / 60.0);
-            assert_eq!(rect(&rt, "transcript"), transcript);
+            let live_transcript = rect(&rt, "transcript");
             let panel = rect(&rt, "live-panel");
+            let wave = rect(&rt, "live-wave");
+            let status = rect(&rt, "live-status");
+            assert_eq!(wave[..3], panel[..3]);
+            assert!((wave[1] + wave[3] - status[1]).abs() <= 1.0);
+            assert!((status[1] + status[3] - size.1).abs() <= 1.0);
+            assert_eq!(panel[0], live_transcript[0]);
+            assert_eq!(panel[2], live_transcript[2]);
+            assert!((panel[1] - live_transcript[1] - live_transcript[3]).abs() <= 1.0);
+            assert!((panel[3] - live_transcript[3]).abs() <= 1.0);
+            assert!((panel[1] + panel[3] - size.1).abs() <= 1.0);
             rt.update(|s, _| {
                 let live = s.live.as_mut().unwrap();
                 live.phase = LivePhase::Active;
@@ -2436,96 +1600,72 @@ mod tests {
             });
             rt.frame(1.0 / 60.0);
             assert_eq!(rect(&rt, "live-panel"), panel);
-            assert_eq!(rect(&rt, "transcript"), transcript);
+            assert_eq!(rect(&rt, "transcript"), live_transcript);
             rt.update(|s, _| {
                 s.live = None;
                 assert_eq!(s.chat().draft.text, draft);
             });
-            rt.frame(1.0 / 60.0);
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
             assert_eq!(rect(&rt, "transcript"), transcript);
             assert!(rt.find("composer").is_some());
         }
     }
 
     #[test]
-    fn navigation_replaces_the_whole_screen_on_the_first_frame() {
-        for size in [(980.0, 740.0), (490.0, 560.0)] {
+    fn text_chat_always_shows_the_composer_without_a_toggle() {
+        for size in [(980.0, 740.0), (390.0, 560.0)] {
             let mut state = State::new();
             state.example();
             let mut runtime =
                 rune::Runtime::new(state, crate::ui::view, size, rune::Env::new(true, 1.0));
             runtime.frame(1.0 / 60.0);
-
-            for (button, outgoing, incoming) in [
-                ("recognition-status", "conversation", "model-library"),
-                ("Разговор", "model-library", "chat-settings"),
-                ("close-settings", "settings", "conversation"),
-                ("new-chat", "message-0", "composer"),
-            ] {
-                let (x, y) = runtime.find(button).unwrap();
-                runtime.pointer_move(x, y);
-                runtime.pointer_down(x, y);
-                runtime.pointer_up(x, y);
-                runtime.frame(1.0 / 60.0);
-                let elements = runtime.elements();
-                assert!(
-                    elements.iter().all(|e| e.key.as_deref() != Some(outgoing)),
-                    "{outgoing} is still present after pressing {button} at {size:?}"
-                );
-                let screen = elements
-                    .iter()
-                    .find(|e| e.key.as_deref() == Some(incoming))
-                    .unwrap();
-                assert_eq!(screen.opacity, 1.0, "{incoming} at {size:?}");
-                assert_eq!(screen.rect, screen.target, "{incoming} at {size:?}");
-            }
+            assert!(runtime.find("sidebar").is_none());
+            assert!(runtime.find("toggle-composer").is_none());
+            assert!(runtime.find("new-chat").is_some());
+            assert!(runtime.find("composer-area").is_some());
+            let (_, tabs_y) = runtime.find("chat-tabs").unwrap();
+            let (_, conversation_y) = runtime.find("conversation").unwrap();
+            assert!(tabs_y < conversation_y);
         }
     }
 
     #[test]
-    fn panels_toggle_independently_and_preserve_the_draft() {
-        for size in [(980.0, 740.0), (490.0, 560.0)] {
-            let mut state = State::new();
-            state.example();
-            state.settings.topic = "Очень длинное название разговора ".repeat(10);
-            let draft = state.chat().draft.text.clone();
-            let mut runtime =
-                rune::Runtime::new(state, crate::ui::view, size, rune::Env::new(true, 1.0));
+    fn answer_actions_show_on_message_hover_or_keyboard_focus() {
+        let mut state = State::new();
+        state.example();
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            (420.0, 740.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(1.0 / 60.0);
+        let opacity = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("message-actions-1"))
+                .unwrap()
+                .opacity
+        };
+        assert_eq!(opacity(&runtime), 0.0);
+        let (x, y) = runtime.find("message-1").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(opacity(&runtime), 1.0);
+        let (x, y) = runtime.find("copy-1").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(opacity(&runtime), 1.0);
+        runtime.pointer_move(4.0, 20.0);
+        for _ in 0..30 {
             runtime.frame(1.0 / 60.0);
-            let panels = ["chat-tabs", "composer-area"];
-            let buttons = ["toggle-sidebar", "toggle-composer"];
-            let anchors = buttons.map(|key| runtime.find(key).unwrap());
-            let click = |rt: &mut rune::Runtime<State>, key| {
-                let (x, y) = rt.find(key).unwrap();
-                rt.pointer_move(x, y);
-                rt.pointer_down(x, y);
-                rt.pointer_up(x, y);
-                rt.frame(1.0 / 60.0);
-            };
-            for (i, button) in buttons.iter().enumerate() {
-                click(&mut runtime, button);
-                for (j, panel) in panels.iter().enumerate() {
-                    assert_eq!(
-                        runtime
-                            .elements()
-                            .iter()
-                            .any(|e| e.key.as_deref() == Some(panel)),
-                        j > i,
-                        "{panel} at {size:?}"
-                    );
-                }
-                assert_eq!(buttons.map(|key| runtime.find(key).unwrap()), anchors);
-            }
-            assert!(runtime.find("new-chat").is_some());
-            assert!(runtime.find("open-settings").is_some());
-            for button in buttons {
-                click(&mut runtime, button);
-            }
-            for panel in panels {
-                assert!(runtime.find(panel).is_some());
-            }
-            runtime.update(|state, _| assert_eq!(state.chat().draft.text, draft));
         }
+        assert_eq!(opacity(&runtime), 0.0);
+        runtime.update(|_, tx| tx.focus("copy-1", true));
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(opacity(&runtime), 1.0);
     }
 
     #[test]
@@ -2537,26 +1677,20 @@ mod tests {
             "stop-audio",
             "composer-status",
             "send",
-            "composer-models",
-            "composer-model",
-            "composer-tts",
-            "composer-voice",
         ];
-        for size in [(980.0, 740.0), (490.0, 560.0)] {
+        for size in [(980.0, 740.0), (390.0, 560.0)] {
             let mut state = State::new();
             state.example();
             state.notice.clear();
-            state.composer_sound = Some(Settings::default());
             for index in 0..28 {
-                state.chat_mut().messages.push(ChatMessage::new(
-                    if index % 2 == 0 {
+                state.chat_mut().messages.push(ChatMessage {
+                    role: if index % 2 == 0 {
                         Role::User
                     } else {
                         Role::Assistant
                     },
-                    format!("Реплика {index}. Разговор о голосовых моделях."),
-                    SpeechHints::default(),
-                ));
+                    content: format!("Реплика {index}. Разговор о голосовых моделях."),
+                });
             }
             let mut runtime =
                 rune::Runtime::new(state, crate::ui::view, size, rune::Env::new(true, 1.0));
@@ -2588,12 +1722,10 @@ mod tests {
             runtime.update(|s, _| {
                 s.notice = "Проверьте подключение. ".repeat(9);
                 s.recording = Recording::Recognizing;
-                s.settings.model = "long-model-id-".repeat(12);
-                s.chat_mut().messages.push(ChatMessage::new(
-                    Role::Assistant,
-                    "Новое сообщение.".into(),
-                    SpeechHints::default(),
-                ));
+                s.chat_mut().messages.push(ChatMessage {
+                    role: Role::Assistant,
+                    content: "Новое сообщение.".into(),
+                });
             });
             runtime.frame(1.0 / 60.0);
             assert_eq!(positions(&runtime), baseline);
@@ -2619,33 +1751,26 @@ mod tests {
     }
 
     #[test]
-    fn reply_uses_composer_voice_and_preserves_chat_settings_and_default_voice() {
-        let mut state = State::new();
-        state.settings.tts_engine = TtsEngine::Vosk;
-        state.settings.voice = 0;
-        state.select_composer_sound(|values| values.voice = 3);
-        state.select_composer_sound(|values| values.tts_engine = TtsEngine::Piper);
-        assert!(matches!(voice(state.composer_sound()), Voice::Piper));
-        state.select_composer_sound(|values| values.tts_engine = TtsEngine::Vosk);
-        state.settings.model = "current-chat-model".into();
-        state.settings.prompt = "Новый промпт.".into();
-        for live in [false, true] {
-            let request = reply_settings(&state.settings, state.composer_sound(), live);
-            assert!(matches!(voice(&request), Voice::Vosk { speaker: 3 }));
-            assert_eq!(request.model, state.settings.model);
-            assert!(request.prompt.starts_with(&state.settings.prompt));
-        }
-        assert!(matches!(voice(&state.settings), Voice::Vosk { speaker: 0 }));
+    fn playback_echo_matches_approximate_phrases_but_not_new_speech() {
+        let answer = "Похоже, вы повторили мою фразу. Давайте по делу: что переводим — язык, направление и объём?";
+        assert!(is_playback_echo(
+            "давайте по делу что переводим язык направление и объём",
+            answer
+        ));
+        assert!(is_playback_echo(
+            "давайте по делу что перевести язык направление и объём",
+            answer
+        ));
+        assert!(!is_playback_echo(
+            "Подожди, переведи пожалуйста на английский",
+            answer
+        ));
+        assert!(!is_playback_echo("стоп", answer));
     }
 
     fn provisional() -> (State, PauseHint) {
         let mut state = State::new();
-        state.settings = Settings {
-            model: Settings::DEEPSEEK_FAST.into(),
-            early_replies: true,
-            ..Default::default()
-        };
-        state.silero_ready = true;
+        state.zonos_ready = true;
         state.gigaam_ready = true;
         let mut live = Live::new(1);
         live.phase = LivePhase::Active;
@@ -2660,11 +1785,6 @@ mod tests {
                 id: 42,
                 content: "Как дела?".into(),
                 partial: String::new(),
-                hints: SpeechHints {
-                    stress: true,
-                    focus: true,
-                },
-                voice: voice(state.composer_sound()),
                 live: true,
                 task: state.runtime.spawn(std::future::pending()),
             },
@@ -2672,354 +1792,6 @@ mod tests {
         });
         state.live = Some(live);
         (state, pause)
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[cfg(target_arch = "aarch64")]
-    fn qwen_short_opener_only_for_spoken_fast_chat() {
-        let mut settings = Settings {
-            tts_engine: crate::settings::TtsEngine::QwenRu,
-            model: Settings::DEEPSEEK_FAST.into(),
-            ..Default::default()
-        };
-        for live in [true, false] {
-            assert_eq!(
-                reply_settings(&settings, &settings, live)
-                    .prompt
-                    .matches("до семи слов")
-                    .count(),
-                1
-            );
-        }
-        settings.quick_replies = false;
-        assert_eq!(
-            reply_settings(&settings, &settings, false).prompt,
-            settings.prompt
-        );
-        settings.quick_replies = true;
-        settings.auto_speak = false;
-        assert_eq!(
-            reply_settings(&settings, &settings, false).prompt,
-            settings.prompt
-        );
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn stress_instruction_is_per_request_and_only_for_silero_deepseek() {
-        use crate::settings::TtsEngine;
-        let mut settings = Settings {
-            tts_engine: TtsEngine::Silero,
-            model: Settings::DEEPSEEK_FAST.into(),
-            prompt: "Моя инструкция.".into(),
-            ..Default::default()
-        };
-        for version in [SileroVersion::V4, SileroVersion::V56] {
-            settings.silero_version = version;
-            for live in [true, false] {
-                let request = reply_settings(&settings, &settings, live);
-                assert!(request.prompt.starts_with(&settings.prompt));
-                assert_eq!(request.prompt.matches("U+0301").count(), 1);
-                assert_eq!(request.prompt.contains("до семи слов"), live);
-            }
-        }
-        assert_eq!(settings.prompt, "Моя инструкция.");
-        settings.silero_stress = false;
-        assert_eq!(
-            reply_settings(&settings, &settings, false).prompt,
-            settings.prompt
-        );
-        settings.silero_stress = true;
-        settings.tts_engine = TtsEngine::Vosk;
-        assert_eq!(
-            reply_settings(&settings, &settings, false).prompt,
-            settings.prompt
-        );
-        settings.tts_engine = TtsEngine::Silero;
-        settings.model = "another-model".into();
-        assert_eq!(
-            reply_settings(&settings, &settings, false).prompt,
-            settings.prompt
-        );
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn intonation_is_independent_of_stress_and_configurable_for_openvoice() {
-        use crate::settings::{Intonation, OpenVoiceSource, SileroVoice, TtsEngine};
-        let mut settings = Settings {
-            tts_engine: TtsEngine::Silero,
-            model: Settings::DEEPSEEK_FAST.into(),
-            silero_stress: false,
-            silero_voice: SileroVoice::Eugene,
-            ..Default::default()
-        };
-        assert!(!settings.use_silero_focus());
-        for style in [
-            Intonation::Conversational,
-            Intonation::Expressive,
-            Intonation::Natural,
-        ] {
-            settings.silero_intonation = style;
-            assert!(settings.use_silero_focus());
-            let request = reply_settings(&settings, &settings, true);
-            assert!(request.prompt.contains("‹сегодня›"));
-            assert_eq!(
-                request.prompt.contains("собеседнику вслух"),
-                style == Intonation::Natural
-            );
-            assert!(!request.prompt.contains("U+0301"));
-            assert!(
-                matches!(voice(&settings), Voice::Silero { intonation, .. } if intonation == style)
-            );
-        }
-        settings.silero_version = SileroVersion::V4;
-        assert!(!settings.use_silero_focus());
-        settings.silero_version = SileroVersion::V56;
-        settings.silero_voice = SileroVoice::Host;
-        assert!(voice(&settings) == Voice::HOST);
-        assert!(!settings.use_silero_focus());
-        settings.openvoice_source = OpenVoiceSource::Eugene;
-        settings.openvoice_intonation = Intonation::Conversational;
-        assert!(settings.use_silero_focus());
-        assert!(matches!(
-            voice(&settings),
-            Voice::OpenVoice {
-                profile: ProfileId::Recording,
-                source: OpenVoiceSource::Eugene,
-                intonation: Intonation::Conversational,
-            }
-        ));
-        let request = reply_settings(&settings, &settings, false);
-        assert!(request.prompt.contains("‹сегодня›"));
-        assert!(!request.prompt.contains("собеседнику вслух"));
-        settings.silero_voice = SileroVoice::Eugene;
-        assert_eq!(settings.intonation(), Intonation::Natural);
-        settings.model = "other".into();
-        assert!(!settings.use_silero_focus());
-    }
-
-    #[test]
-    fn zonos_and_xvibe_send_a_short_reply_together() {
-        let (mut state, _) = provisional();
-        let opener = "Привет! Всё нормально, на связи.";
-        let question = "А у тебя как?";
-        for selected in [
-            Voice::Zonos3Mini(ProfileId::Eugene, None),
-            Voice::XVibePocketTts {
-                speaker: XVibeVoice::Profile(ProfileId::Eugene),
-            },
-        ] {
-            for streamed in [false, true] {
-                state.begin_playback(42, selected, false, Some(vec![]), true);
-                state.playback.as_mut().unwrap().closed = false;
-                let expected = format!("{opener} {question}");
-                if streamed {
-                    state.enqueue(42, opener, false);
-                    assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
-                    state.enqueue(42, &format!(" {question}"), false);
-                    assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
-                    state.enqueue(42, "", true);
-                } else {
-                    state.enqueue(42, &expected, true);
-                }
-                let audio = state.playback.as_mut().unwrap();
-                assert_eq!(audio.next_text(false).as_deref(), Some(expected.as_str()));
-                assert_eq!(audio.next_text(false), None);
-            }
-        }
-    }
-
-    #[test]
-    fn zonos_whole_reply_waits_until_stream_finishes() {
-        let (mut state, _) = provisional();
-        state.settings.zonos_whole_reply = true;
-        state.begin_playback(
-            42,
-            Voice::Zonos3Mini(ProfileId::Eugene, None),
-            false,
-            Some(vec![]),
-            true,
-        );
-        state.playback.as_mut().unwrap().closed = false;
-        let sentence = "Сегодня мы встретились с друзьями и пошли гулять по парку.";
-        let text = format!(
-            "{} Завтра пойдём снова.",
-            format!("{sentence} ").repeat(4).trim()
-        );
-        state.enqueue(42, &text, false);
-        assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
-        state.enqueue(42, "", true);
-        assert_eq!(
-            state.playback.as_mut().unwrap().next_text(false).as_deref(),
-            Some(text.as_str())
-        );
-        assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
-    }
-
-    #[test]
-    fn zonos_starts_long_replies_before_the_text_is_complete() {
-        let (mut state, _) = provisional();
-        state.begin_playback(
-            42,
-            Voice::Zonos3Mini(ProfileId::Eugene, None),
-            false,
-            Some(vec![]),
-            true,
-        );
-        state.playback.as_mut().unwrap().closed = false;
-        state.enqueue(42, "Привет! Всё нормально, на связи. ", false);
-        assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
-        let sentence = "Сегодня мы встретились с друзьями и пошли гулять по парку.";
-        state.enqueue(42, &format!("{sentence} ").repeat(4), false);
-        let audio = state.playback.as_mut().unwrap();
-        assert!(!audio.closed);
-        assert_eq!(
-            audio.next_text(false).as_deref(),
-            Some("Привет! Всё нормально, на связи.")
-        );
-        assert_eq!(audio.next_text(false).as_deref(), Some(sentence));
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn natural_speech_starts_immediately_and_only_waits_during_playback() {
-        let (mut state, _) = provisional();
-        let selected = voice(&Settings {
-            tts_engine: crate::settings::TtsEngine::Silero,
-            silero_intonation: Intonation::Natural,
-            ..Default::default()
-        });
-        // A preview buffer skips device and model warmup in this queue test.
-        state.begin_playback(42, selected, false, Some(vec![]), true);
-        let audio = state.playback.as_mut().unwrap();
-        audio.closed = false;
-        audio.ready.clear();
-        state.enqueue(42, "Слышишь?", false);
-        let audio = state.playback.as_mut().unwrap();
-        assert_eq!(audio.next_text(false).as_deref(), Some("Слышишь?"));
-        audio.active = Some(1);
-        audio.clip = 1;
-        state.enqueue(42, " Тут тихо. За", false);
-        assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
-        state.enqueue(42, " окном дождь. А", false);
-        let audio = state.playback.as_mut().unwrap();
-        assert_eq!(
-            audio.next_text(false).as_deref(),
-            Some("Тут тихо. За окном дождь.")
-        );
-        state.enqueue(42, " дома тепло. И", false);
-        let audio = state.playback.as_mut().unwrap();
-        audio.active = None;
-        assert_eq!(audio.next_text(false).as_deref(), Some("А дома тепло."));
-    }
-
-    #[test]
-    fn focus_is_invisible_across_delta_boundaries_and_retained_for_silero() {
-        let (mut state, pause) = provisional();
-        let mut tx = Tx::default();
-        let marked = "У двери ‹замо́к›.";
-        let early = state
-            .live
-            .as_mut()
-            .unwrap()
-            .confirm(Some(&pause), "Как дела?")
-            .unwrap();
-        state.promote_early(early);
-        for ch in marked.chars() {
-            state.handle(Event::Delta(42, ch.to_string()), &mut tx);
-            assert!(
-                !state
-                    .reply
-                    .as_ref()
-                    .unwrap()
-                    .display_text()
-                    .contains(['‹', '›', '\u{301}'])
-            );
-        }
-        state.handle(Event::Reply(42, Ok(marked.into())), &mut tx);
-        let message = &state.chat().messages[1];
-        assert_eq!(message.content, "У двери замок.");
-        assert_eq!(message.spoken.as_deref(), Some(marked));
-        assert_eq!(state.playback.as_ref().unwrap().queue, [marked]);
-        assert_eq!(
-            SpeechHints {
-                stress: false,
-                focus: true
-            }
-            .chat_text(marked),
-            "У двери замо́к."
-        );
-        assert_eq!(SpeechHints::default().chat_text(marked), marked);
-    }
-
-    #[test]
-    fn separate_streamed_stress_marks_reach_playback_and_replay_only() {
-        use crate::settings::SileroVoice;
-        let (mut state, pause) = provisional();
-        let mut tx = Tx::default();
-        let marked = "Я плачу́ за кофе, а пла́чу от счастья.";
-        let plain = "Я плачу за кофе, а плачу от счастья.";
-        state.handle(Event::Delta(42, "Я плачу".into()), &mut tx);
-        let early = state
-            .live
-            .as_mut()
-            .unwrap()
-            .confirm(Some(&pause), "Как дела?")
-            .unwrap();
-        state.promote_early(early);
-        for delta in ["\u{301}", " за кофе, а пла", "\u{301}чу от счастья."] {
-            state.handle(Event::Delta(42, delta.into()), &mut tx);
-            assert!(
-                !state
-                    .reply
-                    .as_ref()
-                    .unwrap()
-                    .display_text()
-                    .contains('\u{301}')
-            );
-        }
-        assert_eq!(state.reply.as_ref().unwrap().display_text(), plain);
-        state.handle(Event::Reply(42, Ok(marked.into())), &mut tx);
-        assert_eq!(state.playback.as_ref().unwrap().queue, [marked]);
-        let message = &state.chat().messages[1];
-        assert_eq!(message.content, plain);
-        for version in [SileroVersion::V4, SileroVersion::V56] {
-            let voice = Voice::Silero {
-                speaker: SileroVoice::Eugene,
-                version,
-                intonation: crate::settings::Intonation::Conversational,
-                tuning: None,
-                maximum: false,
-                smooth: false,
-            };
-            assert_eq!(message.replay_text(voice), marked);
-        }
-        assert_eq!(message.replay_text(Voice::Vosk { speaker: 1 }), plain);
-        assert_eq!(
-            ChatMessage::new(Role::User, marked.into(), SpeechHints::default()).content,
-            marked
-        );
-    }
-
-    #[test]
-    fn early_requests_require_both_switches_and_the_fast_model() {
-        for (quick, early, model) in [
-            (true, false, Settings::DEEPSEEK_FAST),
-            (false, true, Settings::DEEPSEEK_FAST),
-            (true, true, "another-model"),
-        ] {
-            let (mut state, pause) = provisional();
-            let live = state.live.as_mut().unwrap();
-            live.discard_early();
-            live.tried_early = false;
-            state.settings.quick_replies = quick;
-            state.settings.early_replies = early;
-            state.settings.model = model.into();
-            state.start_early(1, pause, "Как дела?".into());
-            assert!(!state.live.as_ref().unwrap().tried_early);
-        }
     }
 
     #[test]
@@ -3048,26 +1820,11 @@ mod tests {
             }
             assert_eq!(state.chat().messages.len(), 2);
             assert_eq!(state.chat().messages[1].content, answer);
-            assert_eq!(state.playback.as_ref().unwrap().queue, [answer]);
+            assert_eq!(
+                state.playback.as_ref().unwrap().text.as_deref(),
+                Some(answer)
+            );
         }
-    }
-
-    #[test]
-    fn playback_echo_matches_approximate_phrases_but_not_new_speech() {
-        let answer = "Похоже, вы повторили мою фразу. Давайте по делу: что переводим — язык, направление и объём?";
-        assert!(is_playback_echo(
-            "давайте по делу что переводим язык направление и объём",
-            answer
-        ));
-        assert!(is_playback_echo(
-            "давайте по делу что перевести язык направление и объём",
-            answer
-        ));
-        assert!(!is_playback_echo(
-            "Подожди, переведи пожалуйста на английский",
-            answer
-        ));
-        assert!(!is_playback_echo("стоп", answer));
     }
 
     #[test]
@@ -3075,7 +1832,7 @@ mod tests {
     fn live_preview_stops_the_matching_reply_without_closing_the_mic_turn() {
         let (mut state, _) = provisional();
         let reply = state.live.as_mut().unwrap().early.take().unwrap().reply;
-        state.begin_playback(reply.id, reply.voice, true, Some(Vec::new()), false);
+        state.begin_playback(reply.id, true);
         state.reply = Some(reply);
         state.live.as_mut().unwrap().echo_text = "Скажите стоп в любой момент.".into();
 
@@ -3152,202 +1909,13 @@ mod tests {
         assert!(state.playback.is_none() && state.reply.is_none());
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    #[ignore = "requires installed Qwen RU and a macOS output device (muted)"]
-    fn stream_recording_to_muted_device() {
-        check_device(Voice::QwenRu(ProfileId::Recording, QwenSize::Ru17));
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    #[ignore = "requires installed Qwen RU and a macOS output device (muted)"]
-    fn stream_eugene_to_muted_device() {
-        check_device(Voice::QwenRu(ProfileId::Eugene, QwenSize::Ru17));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "requires installed Silero, OpenVoice and a macOS output device (muted)"]
-    fn stream_host_to_muted_device() {
-        check_device(Voice::HOST);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "requires installed xVibePocketTTS and a macOS output device (muted)"]
-    fn stream_xvibe_to_muted_device() {
-        check_device(Voice::XVibePocketTts {
-            speaker: crate::settings::XVibeVoice::MaleDeep,
-        });
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn maximum_quality_preserves_voice_selection_and_rates() {
-        use crate::settings::{SileroVoice, TtsEngine};
-        let mut settings = Settings {
-            tts_engine: TtsEngine::Silero,
-            silero_voice: SileroVoice::Eugene,
-            ..Default::default()
-        };
-        assert_eq!(voice(&settings).output_rate(), 22_050);
-        assert!(!voice(&settings).streams());
-        settings.silero_max_quality = true;
-        settings.silero_smooth_eugene = true;
-        assert!(matches!(
-            voice(&settings),
-            Voice::Silero { smooth: true, .. }
-        ));
-        assert_eq!(voice(&settings).output_rate(), 48_000);
-        assert!(voice(&settings).streams());
-        settings.silero_voice = SileroVoice::Chonishvili;
-        assert!(matches!(
-            voice(&settings),
-            Voice::Silero { smooth: false, .. }
-        ));
-        assert_eq!(voice(&settings).output_rate(), 40_000);
-        assert!(voice(&settings).streams());
-        settings.silero_voice = SileroVoice::Host;
-        assert!(voice(&settings) == Voice::HOST);
-        assert_eq!(voice(&settings).output_rate(), 22_050);
-        settings.tts_engine = TtsEngine::KokoroRu;
-        assert_eq!(voice(&settings).output_rate(), 22_050);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "requires installed Silero, RVC and a macOS output device (muted)"]
-    fn maximum_quality_to_muted_device() {
-        use crate::settings::{SileroVoice, TtsEngine};
-        for speaker in [SileroVoice::Chonishvili, SileroVoice::Eugene] {
-            check_device(voice(&Settings {
-                tts_engine: TtsEngine::Silero,
-                silero_voice: speaker,
-                silero_max_quality: true,
-                silero_intonation: Intonation::Natural,
-                silero_smooth_eugene: true,
-                ..Default::default()
-            }));
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn check_device(voice: Voice) {
-        let root = std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap();
-        let script = std::env::var_os("EFIR_TEST_SPEECH_SCRIPT").unwrap();
-        let speech = crate::speech::Speech::new(root.into(), script.into());
-        speech.warm_voice(voice).unwrap();
-        let (sender, parts) = mpsc::channel();
-        let start = Instant::now();
-        let worker = std::thread::spawn(move || {
-            let mut frames = 0;
-            speech.stream_voice(voice,
-                "Знаешь, я сегодня рано проснулся. За окном ещё было тихо, и только во дворе пели птицы. Я открыл окно и вдруг понял, как давно не слышал эту тишину.", true,
-                |pcm| {
-                    frames += pcm.len() / 2;
-                    sender.send(pcm).is_ok()
-                },
-            ).unwrap();
-            frames
-        });
-        let output = AudioOutput::open(
-            AudioOutputSpec::new(SampleFormat::I16, voice.output_rate(), 1).muted(true),
-        )
-        .unwrap();
-        let mut first = None;
-        feed_stream(
-            &output,
-            parts,
-            &AtomicBool::new(false),
-            matches!(voice, Voice::QwenRu(ProfileId::Eugene, _)),
-            || {
-                first = Some(start.elapsed());
-            },
-        )
-        .unwrap();
-        let frames = worker.join().unwrap();
-        eprintln!(
-            "Output {:?} {} Hz, first push {:?}, total {:?}, frames {}",
-            output.backend(),
-            voice.output_rate(),
-            first.unwrap(),
-            start.elapsed(),
-            frames
-        );
-        assert_eq!(output.heard_frames(), frames as u64);
-        assert!(frames > 22_050);
-    }
-
-    #[test]
-    fn replay_buffers_two_blocks_and_flushes_short_clips() {
-        for blocks in [1, 2, 3] {
-            let output =
-                AudioOutput::open_silent(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1))
-                    .unwrap();
-            let (sender, parts) = mpsc::channel();
-            for _ in 0..blocks {
-                sender.send(vec![1; 7056]).unwrap();
-            }
-            drop(sender);
-            let mut began = false;
-            feed_stream(&output, parts, &AtomicBool::new(false), true, || {
-                began = true;
-            })
-            .unwrap();
-            assert!(began);
-            assert_eq!(output.heard_frames(), 3528 * blocks);
-        }
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    #[ignore = "requires installed Qwen RU and EFIR_TEST_REFERENCE_WAV"]
-    fn replay_matches_reference_wav() {
-        let root = std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap();
-        let script = std::env::var_os("EFIR_TEST_SPEECH_SCRIPT").unwrap();
-        let speech = crate::speech::Speech::new(root.into(), script.into());
-        let mut sentences = Sentences::conversational();
-        let mut queue = sentences.push(QWEN_SAMPLE, true).into();
-        let text = take_passage(&mut queue, true, false).unwrap();
-        assert_eq!(text, QWEN_SAMPLE);
-        assert!(queue.is_empty());
-        let mut references = vec![(
-            QwenSize::Ru17,
-            std::env::var_os("EFIR_TEST_REFERENCE_WAV").unwrap(),
-        )];
-        if let Some(compact) = std::env::var_os("EFIR_TEST_COMPACT_WAV") {
-            references.push((QwenSize::Base06, compact));
-            references.push(references[0].clone());
-        }
-        for (size, path) in references {
-            let voice = Voice::QwenRu(ProfileId::Eugene, size);
-            let reference = std::fs::read(path).unwrap();
-            assert_eq!(&reference[..4], b"RIFF");
-            assert_eq!(&reference[24..28], &voice.output_rate().to_le_bytes());
-            assert_eq!(&reference[36..40], b"data");
-            speech.warm_voice(voice).unwrap();
-            for _ in 0..2 {
-                let mut pcm = Vec::new();
-                speech
-                    .stream_voice(voice, &text, true, |part| {
-                        pcm.extend(part);
-                        true
-                    })
-                    .unwrap();
-                assert_eq!(pcm.len(), reference.len() - 44);
-                assert!(pcm == reference[44..], "replay samples differ from WAV");
-            }
-        }
-    }
-
     #[test]
     fn empty_stream_closes_without_starting_playback() {
         let output =
             AudioOutput::open_silent(AudioOutputSpec::new(SampleFormat::I16, 22_050, 1)).unwrap();
         let (sender, parts) = mpsc::channel();
         drop(sender);
-        feed_stream(&output, parts, &AtomicBool::new(false), false, || {
+        feed_stream(&output, parts, &AtomicBool::new(false), || {
             panic!("empty audio")
         })
         .unwrap();
@@ -3363,7 +1931,7 @@ mod tests {
         .unwrap();
         let (sender, parts) = mpsc::channel();
         sender.send(vec![1; 4410]).unwrap();
-        feed_stream(&output, parts, &AtomicBool::new(false), false, move || {
+        feed_stream(&output, parts, &AtomicBool::new(false), move || {
             sender.send(vec![2; 8820]).unwrap();
         })
         .unwrap();
@@ -3378,7 +1946,7 @@ mod tests {
         let (sender, parts) = mpsc::channel();
         sender.send(vec![1; 4410]).unwrap();
         let cancelled = AtomicBool::new(false);
-        feed_stream(&output, parts, &cancelled, false, || {
+        feed_stream(&output, parts, &cancelled, || {
             cancelled.store(true, Ordering::Release)
         })
         .unwrap();
