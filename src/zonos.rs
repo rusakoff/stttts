@@ -18,6 +18,10 @@ fn error(err: impl std::fmt::Display) -> String {
 }
 
 pub fn binary(script: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        return exe.with_file_name("zonos3-server.exe");
+    }
     let root = script
         .ancestors()
         .nth(2)
@@ -191,14 +195,25 @@ impl Server {
 
     pub fn stream(
         &mut self,
+        text: &str,
+        reference: &Path,
+        send: impl FnMut(Vec<u8>) -> bool,
+    ) -> Result<(), String> {
+        self.stream_report(text, reference, send, |_| {})
+    }
+
+    pub fn stream_report(
+        &mut self,
         mut text: &str,
         reference: &Path,
         mut send: impl FnMut(Vec<u8>) -> bool,
+        mut report: impl FnMut(&str),
     ) -> Result<(), String> {
         let speaker = self.speaker(reference)?;
         loop {
             let end = crate::sentences::speech_chunk_end(text, 360);
             let fragment = text[..end].trim();
+            report(fragment);
             let mut response = self.post(
                 "/v2/generate",
                 json!({
@@ -309,7 +324,11 @@ impl Playback {
         for &sample in samples {
             self.level_window.push(sample);
             if self.level_window.len() == PCM_RATE as usize / 2 {
-                let power = self.level_window.iter().map(|value| value * value).sum::<f32>()
+                let power = self
+                    .level_window
+                    .iter()
+                    .map(|value| value * value)
+                    .sum::<f32>()
                     / self.level_window.len() as f32;
                 if power > 0.0001 {
                     let desired = speech_gain(&self.level_window);
@@ -422,12 +441,18 @@ mod tests {
     fn gain_adjusts_smoothly_after_a_quiet_opening() {
         let tone = |amplitude: f32, count: usize| {
             (0..count)
-                .map(|i| amplitude * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / PCM_RATE as f32).sin())
+                .map(|i| {
+                    amplitude
+                        * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / PCM_RATE as f32).sin()
+                })
                 .collect::<Vec<_>>()
         };
         let mut playback = Playback::default();
         let mut output = Vec::new();
-        let mut collect = |pcm: Vec<u8>| { output.extend(pcm); true };
+        let mut collect = |pcm: Vec<u8>| {
+            output.extend(pcm);
+            true
+        };
         assert!(playback.push(tone(0.01, PCM_RATE as usize / 5), &mut collect));
         let initial_gain = playback.gain.unwrap();
         assert!(playback.push(tone(0.25, PCM_RATE as usize * 2), &mut collect));

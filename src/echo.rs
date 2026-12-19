@@ -11,6 +11,11 @@ const HISTORY: usize = RATE * 2;
 const REFERENCE_WAIT: usize = BLOCK * 8;
 const QUIET_RESET: usize = BLOCK * 25;
 const STARTUP_GUARD: usize = BLOCK * 12;
+const ECHO_SEARCH: usize = BLOCK * 12;
+const CORRELATION_STEP: usize = 4;
+const CORRELATION_WINDOW: usize = BLOCK * 3 / CORRELATION_STEP;
+const RESIDUAL_FLOOR: f32 = 96.0;
+const ECHO_POWER_SHARE: f32 = 0.65;
 
 type Samples = [i16; BLOCK];
 pub type Tap = Arc<Mutex<Timeline>>;
@@ -54,6 +59,16 @@ impl Timeline {
             self.slots[sample % HISTORY] = (sample, (value.clamp(-1.0, 1.0) * 32767.0) as i16);
         }
         self.end = self.end.max(end);
+    }
+
+    fn sample(&self, at: usize) -> Option<i16> {
+        let (index, sample) = self.slots[at % HISTORY];
+        (index == at).then_some(sample)
+    }
+
+    fn difference(&self, at: usize) -> f32 {
+        f32::from(self.sample(at + CORRELATION_STEP).unwrap_or_default())
+            - f32::from(self.sample(at).unwrap_or_default())
     }
 
     fn block(&self, start: usize) -> (Samples, usize) {
@@ -129,12 +144,55 @@ impl SoftwareEcho {
             }
             self.next = Some(start + BLOCK);
             let clean = self.cancel(&near, &far)?;
-            if near_count == 0 || (playing && !reference_ready) {
+            if near_count == 0
+                || (playing && (!reference_ready || self.is_residual_echo(start, &clean)?))
+            {
                 output.extend([0; BLOCK]);
             } else {
                 output.extend(clean);
             }
         }
+    }
+
+    // AEC can briefly leave intelligible speaker audio before its filter has
+    // adapted. Compare a short mic window to recent render audio before the
+    // speech detector sees it. High correlation means the render explains
+    // most of the mic signal. Overlapping independent speech lowers that match.
+    fn is_residual_echo(&self, start: usize, clean: &Samples) -> Result<bool, String> {
+        if clean.iter().map(|&v| f32::from(v).powi(2)).sum::<f32>()
+            < RESIDUAL_FLOOR.powi(2) * BLOCK as f32
+        {
+            return Ok(true);
+        }
+
+        let Some(window) = (start + BLOCK).checked_sub(CORRELATION_WINDOW * CORRELATION_STEP + 1)
+        else {
+            return Ok(false);
+        };
+        let capture: [f32; CORRELATION_WINDOW] = {
+            let mic = self.mic.lock().map_err(|error| error.to_string())?;
+            std::array::from_fn(|i| mic.difference(window + i * CORRELATION_STEP))
+        };
+        let capture_power = capture.iter().map(|v| v * v).sum::<f32>();
+        let first = window.saturating_sub(ECHO_SEARCH);
+        let mut reference = [0.0; ECHO_SEARCH / CORRELATION_STEP + CORRELATION_WINDOW];
+        {
+            let render = self.render.lock().map_err(|error| error.to_string())?;
+            for (i, sample) in reference.iter_mut().enumerate() {
+                *sample = render.difference(first + i * CORRELATION_STEP);
+            }
+        }
+
+        Ok(reference.windows(CORRELATION_WINDOW).any(|far| {
+            let (dot, far_power) = far
+                .iter()
+                .zip(capture)
+                .fold((0.0, 0.0), |(dot, power), (f, n)| {
+                    (dot + f * n, power + f * f)
+                });
+            far_power > RESIDUAL_FLOOR.powi(2) * CORRELATION_WINDOW as f32
+                && dot * dot > ECHO_POWER_SHARE * capture_power * far_power
+        }))
     }
 
     fn cancel(&mut self, near: &Samples, far: &Samples) -> Result<Samples, String> {
@@ -181,6 +239,33 @@ mod tests {
             .push(1.0, &[0.0; 960], 2, 48_000.0);
         echo.drain(&mut output, true).unwrap();
         assert_eq!(output, [0; BLOCK]);
+    }
+
+    #[test]
+    fn residual_filter_rejects_the_speaker_but_preserves_overlapping_sound() {
+        let echo = SoftwareEcho::new();
+        let mut seed = 41_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f32::from((seed >> 16) as i16) / 65_536.0
+        };
+        let far: Vec<_> = (0..RATE).map(|_| noise()).collect();
+        let delay = 4 * BLOCK;
+        let reflected: Vec<_> = (0..RATE)
+            .map(|at| 0.4 * at.checked_sub(delay).map_or(0.0, |i| far[i]))
+            .collect();
+        let start = RATE / 2;
+        let residual = [500_i16; BLOCK];
+        echo.render.lock().unwrap().push(0.0, &far, 1, RATE as f64);
+        echo.mic
+            .lock()
+            .unwrap()
+            .push(0.0, &reflected, 1, RATE as f64);
+        assert!(echo.is_residual_echo(start, &residual).unwrap());
+
+        let mixed: Vec<_> = reflected.iter().map(|&v| v + 0.4 * noise()).collect();
+        echo.mic.lock().unwrap().push(0.0, &mixed, 1, RATE as f64);
+        assert!(!echo.is_residual_echo(start, &residual).unwrap());
     }
 
     #[test]

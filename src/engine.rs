@@ -12,9 +12,7 @@ use crate::go::{self, Message, Model, Usage};
 use crate::live_voice::PauseHint;
 use crate::microphone::{LiveMicEvent, Microphone};
 use crate::settings::{
-    KeySource, QWEN_SUPPORTED, Settings, SileroVersion,
-    Store,
-    TtsEngine, ZONOS_SUPPORTED,
+    KeySource, QWEN_SUPPORTED, Settings, SileroVersion, Store, TtsEngine, ZONOS_SUPPORTED,
 };
 use crate::speech::{Progress, Speech, Voice};
 #[cfg(target_os = "macos")]
@@ -59,6 +57,7 @@ pub enum Event {
     LiveStopped(u32, ResultOf<()>),
     Recognizing(u32),
     EarlyTranscript(u32, PauseHint, String),
+    InterruptTranscript(u32, u32, String),
     Transcript(u32, ResultOf<Transcript>),
     SpeechResumed(u32),
     SpeechStart(u32),
@@ -167,11 +166,43 @@ impl Engine {
             dirs::config_dir().ok_or_else(|| io::Error::other("Каталог настроек недоступен."))?;
         let data = dirs::data_local_dir()
             .ok_or_else(|| io::Error::other("Каталог моделей недоступен."))?;
+        #[cfg(windows)]
+        {
+            let profile =
+                data.join("ru.local.efir/speech/profiles/740ede9fdf6c402fb0fb38006480e097");
+            std::fs::create_dir_all(&profile)?;
+            for (name, bytes) in [
+                (
+                    "name.txt",
+                    &b"\xd0\x94\xd0\xb8\xd0\xba\xd1\x82\xd0\xbe\xd1\x80 1"[..],
+                ),
+                (
+                    "recording.wav",
+                    &include_bytes!("../packaging/windows/voice/recording.wav")[..],
+                ),
+                (
+                    "recording.txt",
+                    &include_bytes!("../packaging/windows/voice/recording.txt")[..],
+                ),
+            ] {
+                let path = profile.join(name);
+                if !path.exists() {
+                    std::fs::write(path, bytes)?;
+                }
+            }
+        }
         let script = std::env::current_exe()?
-            .ancestors()
-            .nth(2)
-            .map(|contents| contents.join("Resources/speech/engine.py"))
+            .parent()
+            .map(|dir| dir.join("speech/engine.py"))
             .filter(|script| script.is_file())
+            .or_else(|| {
+                std::env::current_exe().ok().and_then(|exe| {
+                    exe.ancestors()
+                        .nth(2)
+                        .map(|contents| contents.join("Resources/speech/engine.py"))
+                        .filter(|script| script.is_file())
+                })
+            })
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py"));
         Ok(Self {
             store: Store::new(config.join("ru.local.efir")),
@@ -262,7 +293,13 @@ impl Engine {
         }
     }
 
-    pub fn start_live(self: &Arc<Self>, id: u32, events: Events, quick: bool) -> ResultOf<()> {
+    pub fn start_live(
+        self: &Arc<Self>,
+        id: u32,
+        events: Events,
+        quick: bool,
+        mic_level: rune::Live<f32>,
+    ) -> ResultOf<()> {
         self.key()?;
         if !self.speech.gigaam_ready() {
             return Err("Сначала установите голосовые модели в настройках.".into());
@@ -279,10 +316,21 @@ impl Engine {
             let event = match event {
                 LiveMicEvent::Start => Event::SpeechStart(id),
                 LiveMicEvent::Resumed => Event::SpeechResumed(id),
-                LiveMicEvent::Preview(wav, hint) => {
+                LiveMicEvent::Level(level) => {
+                    let previous = mic_level.get();
+                    let response = if level > previous { 0.65 } else { 0.25 };
+                    mic_level.set(previous + (level - previous) * response);
+                    return;
+                }
+                LiveMicEvent::Preview {
+                    wav,
+                    pause,
+                    playback,
+                } => {
+                    let pause = pause.filter(|_| quick);
                     if !busy.swap(true, Ordering::AcqRel)
                         && audio
-                            .try_send(RecognitionJob::Preview(wav, quick.then_some(hint)))
+                            .try_send((RecognitionJob::Preview(wav, pause), playback))
                             .is_err()
                     {
                         busy.store(false, Ordering::Release);
@@ -291,7 +339,7 @@ impl Engine {
                 }
                 LiveMicEvent::Audio(wav) => {
                     capture_events.send(Event::Recognizing(id));
-                    if audio.try_send(RecognitionJob::Final(wav)).is_ok() {
+                    if audio.try_send((RecognitionJob::Final(wav), None)).is_ok() {
                         return;
                     }
                     Event::Transcript(id, Err("Распознавание занято. Повторите реплику.".into()))
@@ -321,12 +369,22 @@ impl Engine {
                 use std::sync::atomic::Ordering;
                 let _ = engine.speech.warm_recognition();
                 let mut turn = TurnRecognition::default();
-                for job in recordings {
+                for (job, playback) in recordings {
                     if !alive.load(Ordering::Acquire) {
                         break;
                     }
                     let Some(text) = turn.run(job, |wav| engine.speech.transcribe(wav)) else {
                         preview_busy.store(false, Ordering::Release);
+                        if alive.load(Ordering::Acquire)
+                            && let (Some(playback), Some((_, transcript))) =
+                                (playback, &turn.preview)
+                        {
+                            events.send(Event::InterruptTranscript(
+                                id,
+                                playback,
+                                transcript.text.clone(),
+                            ));
+                        }
                         if alive.load(Ordering::Acquire)
                             && let Some((pause, text)) = turn.candidate()
                         {
@@ -392,7 +450,9 @@ pub fn voice(settings: &Settings) -> Voice {
         TtsEngine::QwenRu if QWEN_SUPPORTED => {
             Voice::QwenRu(settings.qwen_ru_profile, settings.qwen_size)
         }
-        TtsEngine::Zonos3Mini if ZONOS_SUPPORTED => Voice::Zonos3Mini(settings.zonos_profile),
+        TtsEngine::Zonos3Mini if ZONOS_SUPPORTED => {
+            Voice::Zonos3Mini(settings.zonos_profile, settings.zonos_rvc())
+        }
         _ => Voice::Vosk {
             speaker: settings.voice,
         },

@@ -563,6 +563,7 @@ class Engine:
         self.last_qwen_use = None
         self.recent_speaker = None
         self.recent_pcm = {}
+        self.zonos_accent = None
 
     def recognition(self):
         import sherpa_onnx
@@ -719,14 +720,16 @@ class Engine:
             yield from streamed_pcm(stream, chunk, minimum=0.14, refine_gain=True,
                                     trim_qwen_gap=engine == "qwen-ru")
 
-    def stream_xvibe(self, text, send, speaker):
+    def stream_xvibe(self, text, send, speaker, stress=True):
         from local_voices import XVibePocketTts
 
         if self.local_name != "xvibe-pocket-tts":
             self.local_voice = XVibePocketTts(self.models / "xvibe-pocket-tts")
             self.local_name = "xvibe-pocket-tts"
         normalized = spoken_text(text, for_local=True)
-        with closing(self.local_voice.stream(normalized, speaker)) as stream:
+        stream = (self.local_voice.stream(normalized, speaker) if stress
+                  else self.local_voice.stream(normalized, speaker, stress=False))
+        with closing(stream) as stream:
             for pcm in streamed_pcm(stream, normalized, minimum=0.14, refine_gain=True):
                 if send(base64.b64encode(pcm).decode("ascii")) is False:
                     return
@@ -887,6 +890,14 @@ class Engine:
                 elif request["operation"] == "warm_recognition":
                     self.warm_recognition()
                     emit(result="")
+                elif request["operation"] == "accentuate":
+                    if self.zonos_accent is None:
+                        from local_voices import load_qwen_stress_models
+                        from ruaccent import RUAccent
+                        self.zonos_accent = load_qwen_stress_models(
+                            self.models / "kokoro-ru" / "accent", RUAccent())
+                    from silero_text import accentuate
+                    emit(result=accentuate(request["text"], self.zonos_accent))
                 elif request["operation"] == "warm_voice":
                     emit(result=self.warm_voice(request.get("engine", "vosk"), request.get("speaker"),
                                                 live=request.get("live", False), tuning=request.get("tuning"),
@@ -894,6 +905,22 @@ class Engine:
                 elif request["operation"] == "stream_recording":
                     self.stream_recording(request["text"], send_audio, request.get("speaker", "recording"),
                                           engine=request.get("engine", "qwen-ru"))
+                    emit(result="")
+                elif request["operation"] == "convert_rvc":
+                    import numpy as np
+                    from rvc import Converter
+
+                    if self.rvc is None:
+                        self.rvc = Converter(self.models / "rvc")
+                    self.rvc.select(request["speaker"])
+                    audio = np.frombuffer(base64.b64decode(request["pcm"]), dtype="<i2")
+                    audio = audio.astype(np.float32) / 32768
+                    text = request["text"]
+                    stream = self.rvc.stream(audio, PCM_RATE, text=text, tuning=request["tuning"])
+                    with closing(streamed_pcm(stream, text, minimum=0.26, refine_gain=False)) as blocks:
+                        for block in blocks:
+                            if not send_audio(base64.b64encode(block).decode("ascii")):
+                                break
                     emit(result="")
                 elif request["operation"] in ("stream_rvc", "stream_silero"):
                     blocks = self.render_pcm(request["text"], request["engine"], request["speaker"],
@@ -906,7 +933,8 @@ class Engine:
                                 break
                     emit(result="")
                 elif request["operation"] == "stream_xvibe":
-                    self.stream_xvibe(request["text"], send_audio, request["speaker"])
+                    self.stream_xvibe(request["text"], send_audio, request["speaker"],
+                                      stress=request.get("stress", True))
                     emit(result="")
                 elif request["operation"] == "synthesize":
                     emit(result=self.synthesize(
@@ -944,6 +972,18 @@ def prepare_openvoice(root):
     emit(stage="ready", percent=None)
 
 
+def prepare_ruaccent(root):
+    from local_voices import install_files, load_qwen_stress_models
+    from ruaccent import RUAccent
+    from silero_text import accentuate
+
+    install_files(root / "kokoro-ru", "ruaccent", emit)
+    accent = load_qwen_stress_models(root / "kokoro-ru" / "accent", RUAccent())
+    if not accentuate("Мы подошли к старому замку.", accent):
+        raise ValueError("Не удалось проверить расстановку ударений.")
+    emit(stage="ready", percent=None)
+
+
 def prepare_local(root, name):
     from local_voices import XVIBE_VOICES, install_files
 
@@ -972,6 +1012,7 @@ if __name__ == "__main__":
                   "prepare-rvc-silero-v4": lambda root: prepare_rvc(root, "silero-v4"),
                   "prepare-openvoice": prepare_openvoice,
                   "prepare-kokoro": prepare_kokoro,
+                  "prepare-ruaccent": prepare_ruaccent,
                   "prepare-piper": prepare_piper,
                   "prepare-tiny-voca-ru": lambda root: prepare_local(root, "tiny-voca-ru"),
                   "prepare-xvibe-pocket-tts": lambda root: prepare_local(root, "xvibe-pocket-tts"),

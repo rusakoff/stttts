@@ -15,10 +15,22 @@ macro_rules! outline {
 
 outline!(WAVE, r#"<path d="M3 11v2m4-6v10m5-14v18m5-14v10m4-6v2"/>"#);
 outline!(
+    TRANSCRIBE,
+    r#"<path d="M4 8V5a1 1 0 0 1 1-1h3m8 0h3a1 1 0 0 1 1 1v3m0 8v3a1 1 0 0 1-1 1h-3m-8 0H5a1 1 0 0 1-1-1v-3m4-6h8m-8 4h6"/>"#
+);
+outline!(
     CHAT,
     r#"<path d="M20 6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v14l4-3h10a2 2 0 0 0 2-2z"/>"#
 );
 outline!(PLUS, r#"<path d="M12 5v14M5 12h14"/>"#);
+outline!(
+    SIDEBAR,
+    r#"<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/>"#
+);
+outline!(
+    PANEL_BOTTOM,
+    r#"<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 13h18"/>"#
+);
 outline!(CLOSE, r#"<path d="m6 6 12 12M18 6 6 18"/>"#);
 outline!(
     SETTINGS,
@@ -53,8 +65,8 @@ outline!(
     r#"<path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/>"#
 );
 outline!(
-    KEY,
-    r#"<circle cx="8" cy="8" r="4"/><path d="m11 11 8 8m-3-3 2-2"/>"#
+    PLUG,
+    r#"<path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zm5 8v5"/>"#
 );
 outline!(
     CHECK,

@@ -174,10 +174,10 @@ class XVibePocketTts:
             self.speaker = speaker
         return self.state
 
-    def inputs(self, text, speaker):
+    def inputs(self, text, speaker, stress=True):
         from silero_text import accentuate
 
-        marked = accentuate(text, self.accent).replace("ё\u0301", "ё").replace("Ё\u0301", "Ё")
+        marked = accentuate(text, self.accent).replace("ё\u0301", "ё").replace("Ё\u0301", "Ё") if stress else text
         return self.prepare_speaker(speaker), marked
 
     def generate(self, text, speaker):
@@ -185,8 +185,8 @@ class XVibePocketTts:
         audio = self.model.generate_audio(state, marked)
         yield audio.detach().numpy(), self.model.sample_rate
 
-    def stream(self, text, speaker):
-        state, marked = self.inputs(text, speaker)
+    def stream(self, text, speaker, stress=True):
+        state, marked = self.inputs(text, speaker, stress=stress)
         with closing(self.model.generate_audio_stream(state, marked)) as chunks:
             for audio in chunks:
                 yield audio.detach().numpy(), self.model.sample_rate

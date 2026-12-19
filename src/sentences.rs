@@ -108,14 +108,17 @@ pub fn speech_chunk_end(text: &str, limit: usize) -> usize {
             }
         }
     }
-    sentence.or(clause).or(space.filter(|&i| i > 0)).unwrap_or_else(|| {
-        text.grapheme_indices(true)
-            .map(|(index, _)| index)
-            .take_while(|&index| index <= cut)
-            .last()
-            .filter(|&index| index > 0)
-            .unwrap_or_else(|| text.graphemes(true).next().unwrap().len())
-    })
+    sentence
+        .or(clause)
+        .or(space.filter(|&i| i > 0))
+        .unwrap_or_else(|| {
+            text.grapheme_indices(true)
+                .map(|(index, _)| index)
+                .take_while(|&index| index <= cut)
+                .last()
+                .filter(|&index| index > 0)
+                .unwrap_or_else(|| text.graphemes(true).next().unwrap().len())
+        })
 }
 
 /// Keep prosody across sentence boundaries. Never

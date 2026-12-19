@@ -13,10 +13,25 @@ const SHORT_SILENCE: usize = 32;
 const LONG_SILENCE: usize = 46;
 const TAIL: usize = 10;
 const PREVIEW_SILENCE: usize = 11; // 176 ms, just beyond the retained tail
+#[cfg(target_os = "macos")]
+const INTERRUPT_FIRST: usize = 32; // About 0.5 s, including the onset.
+#[cfg(target_os = "macos")]
+const INTERRUPT_INTERVAL: usize = 30;
+#[cfg(target_os = "macos")]
+const INTERRUPT_WINDOW: usize = 125;
 const QUICK_SHORT: usize = 20; // 320 ms
 const QUICK_QUESTION: usize = 22; // 352 ms
 const QUICK_LONG: usize = 27; // 432 ms
 const MAX_FRAMES: usize = 28 * WAV_RATE as usize / FRAME;
+
+pub fn speech_level(frame: &[i16; FRAME]) -> f32 {
+    let power = frame
+        .iter()
+        .map(|&sample| f32::from(sample).powi(2))
+        .sum::<f32>();
+    let rms = (power / FRAME as f32).sqrt() / 32768.0;
+    ((rms - 0.006) * 7.0).clamp(0.0, 1.0).sqrt()
+}
 
 /// A neural speech gate complements Earshot's frame scores. The model runs on
 /// the capture worker and its state is reset whenever audio capture is reset.
@@ -58,6 +73,11 @@ impl SpeechVad {
     pub fn reset(&mut self) {
         self.earshot = earshot::Detector::default();
         self.silero.reset();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn detected(&self) -> bool {
+        self.silero.detected()
     }
 
     pub fn predict(&mut self, frame: &[i16; FRAME]) -> f32 {
@@ -140,6 +160,8 @@ pub struct TurnDetector {
     quiet: usize,
     longest_pause: usize,
     hint: Option<PauseHint>,
+    #[cfg(target_os = "macos")]
+    interrupt_at: usize,
 }
 
 impl TurnDetector {
@@ -158,6 +180,22 @@ impl TurnDetector {
         self.hint = Some(hint.clone());
         let end = self.current.len() - (PREVIEW_SILENCE - TAIL) * FRAME;
         Some((&self.current[..end], hint))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn in_turn(&self) -> bool {
+        !self.current.is_empty()
+    }
+
+    /// Sample an ongoing turn without ending it or shortening its next pause.
+    #[cfg(target_os = "macos")]
+    pub fn interrupt_preview(&mut self) -> Option<&[i16]> {
+        if self.current.is_empty() || self.quiet > 0 || self.current.len() < self.interrupt_at {
+            return None;
+        }
+        let end = self.current.len();
+        self.interrupt_at = end + INTERRUPT_INTERVAL * FRAME;
+        Some(&self.current[end.saturating_sub(INTERRUPT_WINDOW * FRAME)..])
     }
 
     fn silence_limit(&self, duration: usize) -> usize {
@@ -195,6 +233,10 @@ impl TurnDetector {
                 return None;
             }
             self.current.extend(self.leading.drain(..).flatten());
+            #[cfg(target_os = "macos")]
+            {
+                self.interrupt_at = self.current.len() + (INTERRUPT_FIRST - ONSET) * FRAME;
+            }
             return Some(TurnEvent::Start);
         }
 
@@ -339,6 +381,33 @@ mod tests {
         assert!(samples.len() >= WAV_RATE as usize / 10);
         assert!(!detector.has_speech());
         assert!(detector.finish_interrupted().is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn interruption_can_be_recognized_before_the_first_pause() {
+        let mut detector = start_speaking(INTERRUPT_FIRST - 1);
+        assert!(detector.interrupt_preview().is_none());
+        assert!(detector.push([100; FRAME], 0.9).is_none());
+        assert_eq!(
+            detector.interrupt_preview().unwrap().len(),
+            INTERRUPT_FIRST * FRAME
+        );
+        assert!(detector.preview().is_none());
+
+        for _ in 1..INTERRUPT_INTERVAL {
+            detector.push([100; FRAME], 0.9);
+            assert!(detector.interrupt_preview().is_none());
+        }
+        detector.push([100; FRAME], 0.9);
+        let sample = detector.interrupt_preview().unwrap().len();
+        for _ in 0..LONG_SILENCE {
+            if let Some(TurnEvent::End(samples)) = detector.push([0; FRAME], 0.1) {
+                assert!(samples.len() > sample);
+                return;
+            }
+        }
+        panic!("the full utterance should still be delivered after previewing");
     }
 
     #[test]

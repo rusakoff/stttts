@@ -9,8 +9,8 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 
 use crate::settings::{
-    Intonation, KokoroRuVoice, OpenVoiceSource, QWEN_SUPPORTED, QwenSize,
-    RvcTuning, SileroVersion, SileroVoice, TinyVocaRuVoice, XVibeVoice, ZONOS_SUPPORTED,
+    Intonation, KokoroRuVoice, OpenVoiceSource, QWEN_SUPPORTED, QwenSize, RvcTuning, SileroVersion,
+    SileroVoice, TinyVocaRuVoice, XVibeVoice, ZONOS_SUPPORTED,
 };
 
 impl QwenSize {
@@ -75,7 +75,7 @@ pub enum Voice {
         speaker: KokoroRuVoice,
     },
     QwenRu(ProfileId, QwenSize),
-    Zonos3Mini(ProfileId),
+    Zonos3Mini(ProfileId, Option<(SileroVoice, RvcTuning)>),
 }
 
 impl Voice {
@@ -103,14 +103,12 @@ impl Voice {
     }
 
     pub fn streams(self) -> bool {
-        // The live WAV player has a fixed 22.05 kHz clock. Native-rate Silero
-        // uses the same variable-rate streaming output as RVC in every mode.
         matches!(
             self,
             Self::QwenRu(..)
                 | Self::OpenVoice { .. }
                 | Self::XVibePocketTts { .. }
-                | Self::Zonos3Mini(_)
+                | Self::Zonos3Mini(..)
         ) || matches!(self, Self::Silero {speaker, maximum, ..} if maximum || speaker.is_rvc())
     }
 }
@@ -133,6 +131,8 @@ pub struct Speech {
     kokoro_ru: Mutex<Option<Worker>>,
     qwen_ru: Mutex<Option<Worker>>,
     zonos: Mutex<Option<zonos::Server>>,
+    zonos_accent: Mutex<Option<Worker>>,
+    zonos_rvc: Mutex<Option<Worker>>,
 }
 
 impl Speech {
@@ -150,6 +150,8 @@ impl Speech {
             kokoro_ru: Mutex::new(None),
             qwen_ru: Mutex::new(None),
             zonos: Mutex::new(None),
+            zonos_accent: Mutex::new(None),
+            zonos_rvc: Mutex::new(None),
         }
     }
 
@@ -325,7 +327,7 @@ impl Speech {
 
     pub fn setup_zonos(&self, progress: impl Fn(Progress)) -> Result<(), String> {
         if !ZONOS_SUPPORTED {
-            return Err("Для ZONOS3-Mini нужен Mac с Apple Silicon.".into());
+            return Err("ZONOS3-Mini недоступен на этой платформе.".into());
         }
         if self.zonos_ready() {
             return Ok(());
@@ -340,24 +342,77 @@ impl Speech {
         }
         let model = self.root.join("models/zonos3-mini");
         model_download::hugging_face(&model, &Self::zonos_assets(), |percent| {
-            progress(Progress { stage: "zonos3-mini".into(), percent: Some(percent) });
+            progress(Progress {
+                stage: "zonos3-mini".into(),
+                percent: Some(percent),
+            });
         })
         .map_err(|error| format!("ZONOS3-Mini: {error}"))?;
-        progress(Progress { stage: "zonos3-mini_check".into(), percent: None });
+        progress(Progress {
+            stage: "zonos3-mini_check".into(),
+            percent: None,
+        });
         let mut server = zonos::Server::spawn(&executable, &model)?;
-        server.warm(&self.zonos_reference(ProfileId::Eugene))?;
+        let profile = if cfg!(windows) {
+            ProfileId::Custom(uuid::Uuid::from_u128(0x740ede9fdf6c402fb0fb38006480e097))
+        } else {
+            ProfileId::Eugene
+        };
+        server.warm(&self.zonos_reference(profile))?;
         std::fs::write(self.root.join("ready-zonos3-mini-v1"), b"").map_err(speech_error)?;
         *self.zonos.lock().map_err(speech_error)? = Some(server);
-        progress(Progress { stage: "ready".into(), percent: None });
+        progress(Progress {
+            stage: "ready".into(),
+            percent: None,
+        });
         Ok(())
     }
 
     fn zonos_reference(&self, profile: ProfileId) -> PathBuf {
         match profile {
             ProfileId::Recording => self.profiles_dir().join("recording.wav"),
-            ProfileId::Custom(_) => self.profiles_dir().join(profile.key()).join("recording.wav"),
-            _ => self.script.with_file_name("presets").join(format!("{}.wav", profile.key())),
+            ProfileId::Custom(_) => self
+                .profiles_dir()
+                .join(profile.key())
+                .join("recording.wav"),
+            _ => self
+                .script
+                .with_file_name("presets")
+                .join(format!("{}.wav", profile.key())),
         }
+    }
+
+    fn setup_zonos_accent(&self) -> Result<(), String> {
+        self.install(
+            |_| {},
+            || {
+                let manifest: Value = serde_json::from_str(include_str!("../speech/models.json"))
+                    .expect("valid speech model manifest");
+                self.root.join("ready-ruaccent-v1").is_file()
+                    && self.python("ruaccent-runtime").is_file()
+                    && Self::assets_ready(
+                        &self.root.join("models/kokoro-ru"),
+                        &manifest["ruaccent"],
+                    )
+            },
+            "ruaccent-runtime",
+            "requirements-ruaccent.txt",
+            "prepare-ruaccent",
+            "ready-ruaccent-v1",
+        )
+    }
+
+    fn accent_zonos(&self, text: &str) -> Result<String, String> {
+        self.setup_zonos_accent()?;
+        self.request(
+            &self.zonos_accent,
+            &self.python("ruaccent-runtime"),
+            json!({"operation":"accentuate", "text":text}),
+        )
+    }
+
+    pub fn warm_zonos_accent(&self) -> Result<(), String> {
+        self.accent_zonos("Сегодня хорошая погода.").map(drop)
     }
 
     fn zonos_request<T>(
@@ -372,7 +427,7 @@ impl Speech {
         if !reference.is_file() {
             return Err("Не найден образец выбранного голоса.".into());
         }
-        self.release_other_voices(Voice::Zonos3Mini(profile));
+        self.release_other_voices(Voice::Zonos3Mini(profile, None));
         let mut worker = self.zonos.lock().map_err(speech_error)?;
         if worker.as_mut().is_some_and(|active| !active.running()) {
             worker.take();
@@ -439,12 +494,21 @@ impl Speech {
             &self.root.join(native_speech::GIGAAM),
             &GIGAAM_ASSETS,
             |percent| {
-                progress(Progress { stage: "gigaam".into(), percent: Some(percent) });
+                progress(Progress {
+                    stage: "gigaam".into(),
+                    percent: Some(percent),
+                });
             },
         )?;
-        progress(Progress { stage: "gigaam_check".into(), percent: None });
+        progress(Progress {
+            stage: "gigaam_check".into(),
+            percent: None,
+        });
         self.warm_recognition()?;
-        progress(Progress { stage: "ready".into(), percent: None });
+        progress(Progress {
+            stage: "ready".into(),
+            percent: None,
+        });
         Ok(())
     }
 
@@ -513,9 +577,17 @@ impl Speech {
         let mut kokoro = self.kokoro.lock().map_err(speech_error)?;
         *kokoro = Some(native_speech::download_kokoro(
             &self.root.join(native_speech::KOKORO),
-            |stage, percent| progress(Progress { stage: stage.into(), percent }),
+            |stage, percent| {
+                progress(Progress {
+                    stage: stage.into(),
+                    percent,
+                })
+            },
         )?);
-        progress(Progress { stage: "ready".into(), percent: None });
+        progress(Progress {
+            stage: "ready".into(),
+            percent: None,
+        });
         Ok(())
     }
 
@@ -673,7 +745,10 @@ impl Speech {
     fn kokoro_audio(&self, text: Option<&str>) -> Result<Vec<u8>, String> {
         let mut kokoro = self.kokoro.lock().map_err(speech_error)?;
         if let Some(tts) = kokoro.as_ref() {
-            return text.map_or_else(|| Ok(Vec::new()), |text| native_speech::kokoro_audio(tts, text));
+            return text.map_or_else(
+                || Ok(Vec::new()),
+                |text| native_speech::kokoro_audio(tts, text),
+            );
         }
         if !self.kokoro_ready() {
             return Err("Сначала установите Kokoro в настройках звука.".into());
@@ -685,7 +760,7 @@ impl Speech {
     }
 
     pub fn warm_voice(&self, voice: Voice) -> Result<(), String> {
-        if let Voice::Zonos3Mini(profile) = voice {
+        if let Voice::Zonos3Mini(profile, _) = voice {
             return self.zonos_request(profile, zonos::Server::warm);
         }
         if voice == Voice::Kokoro {
@@ -720,14 +795,13 @@ impl Speech {
         if voice == Voice::Kokoro {
             return self.kokoro_audio(Some(text));
         }
-        if let Voice::Zonos3Mini(profile) = voice {
+        if let Voice::Zonos3Mini(profile, rvc) = voice {
+            let text = self.accent_zonos(text)?;
             let mut samples = Vec::new();
-            self.zonos_request(profile, |server, reference| {
-                server.stream(text, reference, |pcm| {
-                    samples.extend(pcm.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
-                    true
-                })
-            })?;
+            self.stream_zonos(profile, rvc, &text, |pcm| {
+                samples.extend(pcm.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])));
+                true
+            }, |_| {})?;
             return Ok(crate::microphone::pcm_wave_at(&samples, zonos::PCM_RATE));
         }
         let encoded = self.voice_request(
@@ -744,12 +818,30 @@ impl Speech {
         opening: bool,
         mut send: impl FnMut(Vec<u8>) -> bool,
     ) -> Result<(), String> {
+        self.stream_voice_report(voice, text, opening, true, true, &mut send, |_| {})
+    }
+
+    pub fn stream_voice_report(
+        &self,
+        voice: Voice,
+        text: &str,
+        opening: bool,
+        zonos_stress: bool,
+        xvibe_stress: bool,
+        mut send: impl FnMut(Vec<u8>) -> bool,
+        report: impl FnMut(&str),
+    ) -> Result<(), String> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > 4000 {
             return Err("Проверьте текст для озвучивания.".into());
         }
-        if let Voice::Zonos3Mini(profile) = voice {
-            return self.zonos_request(profile, |server, reference| server.stream(text, reference, send));
+        if let Voice::Zonos3Mini(profile, rvc) = voice {
+            let text = if zonos_stress {
+                self.accent_zonos(text)?
+            } else {
+                text.to_owned()
+            };
+            return self.stream_zonos(profile, rvc, &text, send, report);
         }
         if let Voice::OpenVoice {
             profile,
@@ -818,6 +910,9 @@ impl Speech {
         };
         self.release_other_voices(voice);
         let mut payload = json!({"operation":operation, "text":text, "speaker":speaker});
+        if matches!(voice, Voice::XVibePocketTts { .. }) {
+            payload["stress"] = json!(xvibe_stress);
+        }
         if let Voice::QwenRu(_, size) = voice {
             payload["engine"] = json!(size.engine());
         }
@@ -825,10 +920,62 @@ impl Speech {
             .map(drop)
     }
 
+    fn stream_zonos(
+        &self,
+        profile: ProfileId,
+        rvc: Option<(SileroVoice, RvcTuning)>,
+        mut text: &str,
+        mut send: impl FnMut(Vec<u8>) -> bool,
+        mut report: impl FnMut(&str),
+    ) -> Result<(), String> {
+        let Some((speaker, tuning)) = rvc else {
+            if let Ok(mut worker) = self.zonos_rvc.try_lock() {
+                worker.take();
+            }
+            return self.zonos_request(profile, |server, reference| {
+                server.stream_report(text, reference, send, report)
+            });
+        };
+        if !self.rvc_ready() {
+            return Err("Сначала установите RVC в настройках звука.".into());
+        }
+
+        // Use the same phrase boundaries as the native stream. RVC needs
+        // the complete phrase to analyze pauses and filter the source audio.
+        while !text.is_empty() {
+            let end = crate::sentences::speech_chunk_end(text, 360);
+            let fragment = text[..end].trim();
+            report(fragment);
+            let mut pcm = Vec::new();
+            self.zonos_request(profile, |server, reference| {
+                server.stream(fragment, reference, |block| {
+                    pcm.extend(block);
+                    true
+                })
+            })?;
+            let mut active = true;
+            self.exchange(
+                &self.zonos_rvc,
+                &self.python("silero-runtime"),
+                json!({"operation":"convert_rvc", "speaker":speaker, "tuning":tuning,
+                       "text":fragment, "pcm":STANDARD.encode(pcm)}),
+                Some(&mut |block| {
+                    active = send(block);
+                    active
+                }),
+            )?;
+            if !active {
+                break;
+            }
+            text = text[end..].trim_start();
+        }
+        Ok(())
+    }
+
     fn release_other_voices(&self, voice: Voice) {
         // Keep enough memory for the active Russian model. English Kokoro can
         // still play between Russian clips.
-        if matches!(voice, Voice::QwenRu(..) | Voice::Zonos3Mini(_)) {
+        if matches!(voice, Voice::QwenRu(..) | Voice::Zonos3Mini(..)) {
             for idle in [
                 &self.piper,
                 &self.tiny_voca_ru,
@@ -847,8 +994,18 @@ impl Speech {
         {
             worker.take();
         }
-        if !matches!(voice, Voice::Kokoro | Voice::Zonos3Mini(_))
+        if !matches!(voice, Voice::Kokoro | Voice::Zonos3Mini(..))
             && let Ok(mut worker) = self.zonos.try_lock()
+        {
+            worker.take();
+        }
+        if !matches!(voice, Voice::Kokoro | Voice::Zonos3Mini(..))
+            && let Ok(mut worker) = self.zonos_rvc.try_lock()
+        {
+            worker.take();
+        }
+        if !matches!(voice, Voice::Kokoro | Voice::Zonos3Mini(..))
+            && let Ok(mut worker) = self.zonos_accent.try_lock()
         {
             worker.take();
         }
@@ -917,7 +1074,7 @@ impl Speech {
                 payload["speaker"] = json!(profile.key());
                 self.request(&self.qwen_ru, &self.python("qwen-ru-runtime"), payload)
             }
-            Voice::Zonos3Mini(_) => unreachable!("ZONOS uses the native transport"),
+            Voice::Zonos3Mini(..) => unreachable!("ZONOS uses the native transport"),
             Voice::Kokoro => unreachable!("Kokoro uses native inference"),
             Voice::Piper => {
                 if !self.piper_ready() {
@@ -1126,13 +1283,10 @@ fn uv_path() -> PathBuf {
 
 fn worker_command(python: &Path, models: &Path) -> Command {
     let mut command = child_command(python);
-    let cached_runtime = [
-        "qwen-ru-runtime",
-        "xvibe-pocket-tts-runtime",
-    ]
-    .map(|name| models.with_file_name(name))
-    .into_iter()
-    .find(|runtime| python.starts_with(runtime));
+    let cached_runtime = ["qwen-ru-runtime", "xvibe-pocket-tts-runtime"]
+        .map(|name| models.with_file_name(name))
+        .into_iter()
+        .find(|runtime| python.starts_with(runtime));
     if let Some(runtime) = cached_runtime {
         // Cache imported modules outside the signed application bundle.
         // Installation primes this directory for subsequent launches.
@@ -1192,6 +1346,61 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "installs and tests RUAccent on the configured speech root"]
+    fn zonos_contextual_stress() {
+        let root = PathBuf::from(std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap());
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py");
+        let speech = Speech::new(root, script);
+        let start = std::time::Instant::now();
+        let castle = speech
+            .accent_zonos("Мы увидели старый замок на холме.")
+            .unwrap();
+        eprintln!("RUAccent setup and first request: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let lock = speech.accent_zonos("Я открыл замок ключом.").unwrap();
+        eprintln!("RUAccent warm request: {:?}", start.elapsed());
+        assert!(castle.contains("за\u{301}мок"), "{castle}");
+        assert!(lock.contains("замо\u{301}к"), "{lock}");
+        assert!(
+            speech
+                .accent_zonos("Здесь стоял з+амок.")
+                .unwrap()
+                .contains("за\u{301}мок")
+        );
+        let voice = Voice::Zonos3Mini(ProfileId::Eugene, None);
+        let audio = speech
+            .synthesize("Мы увидели старый замок на холме.", voice, true)
+            .unwrap();
+        assert!(audio.len() > 44_100);
+        let mut reported = Vec::new();
+        speech
+            .stream_voice_report(
+                voice,
+                "Мы увидели старый замок на холме.",
+                true,
+                true,
+                true,
+                |_| true,
+                |fragment| reported.push(fragment.to_owned()),
+            )
+            .unwrap();
+        assert_eq!(reported, [castle]);
+        let mut plain = Vec::new();
+        speech
+            .stream_voice_report(
+                voice,
+                "Мы увидели старый замок на холме.",
+                true,
+                false,
+                true,
+                |_| true,
+                |fragment| plain.push(fragment.to_owned()),
+            )
+            .unwrap();
+        assert_eq!(plain, ["Мы увидели старый замок на холме."]);
+    }
+
+    #[test]
     #[ignore = "uses installed GigaAM and Kokoro, and ZONOS on Apple Silicon, under EFIR_TEST_SPEECH_ROOT"]
     #[cfg(unix)]
     fn native_speech_works_without_python() {
@@ -1220,17 +1429,33 @@ mod tests {
         let mut samples = hound::WavReader::new(std::io::Cursor::new(audio)).unwrap();
         assert_eq!(samples.spec().sample_rate, 22_050);
         assert!(samples.len() > 22_050);
-        assert!(samples.samples::<i16>().any(|sample| sample.unwrap().unsigned_abs() > 100));
+        assert!(
+            samples
+                .samples::<i16>()
+                .any(|sample| sample.unwrap().unsigned_abs() > 100)
+        );
         if ZONOS_SUPPORTED {
             let model = "models/zonos3-mini";
             std::os::unix::fs::symlink(installed.join(model), root.join(model)).unwrap();
             std::fs::write(root.join("ready-zonos3-mini-v1"), b"").unwrap();
-            let voice = Voice::Zonos3Mini(ProfileId::Eugene);
-            speech.warm_voice(voice).unwrap();
-            let audio = speech
-                .synthesize("Привет! Всё нормально, на связи. А у тебя как?", voice, true)
+            let mut server = zonos::Server::spawn(
+                &zonos::binary(&speech.script),
+                &root.join("models/zonos3-mini"),
+            )
+            .unwrap();
+            let reference = speech.zonos_reference(ProfileId::Eugene);
+            let mut audio = Vec::new();
+            server
+                .stream(
+                    "Привет! Всё нормально, на связи. А у тебя как?",
+                    &reference,
+                    |pcm| {
+                        audio.extend(pcm);
+                        true
+                    },
+                )
                 .unwrap();
-            assert!(audio.len() > 44_100 && audio[44..].iter().any(|&byte| byte != 0));
+            assert!(audio.len() > 44_100 && audio.iter().any(|&byte| byte != 0));
         }
     }
 
@@ -1238,7 +1463,10 @@ mod tests {
     #[ignore = "downloads the native GigaAM and Kokoro models into a temporary directory"]
     fn install_native_speech_without_python() {
         let root = tempfile::tempdir().unwrap();
-        let speech = Speech::new(root.path().to_owned(), root.path().join("missing-engine.py"));
+        let speech = Speech::new(
+            root.path().to_owned(),
+            root.path().join("missing-engine.py"),
+        );
         let progress = |report: Progress| {
             if report.percent.is_none_or(|value| value % 10 == 0) {
                 eprintln!("{} {:?}", report.stage, report.percent);
@@ -1248,7 +1476,9 @@ mod tests {
         speech.setup_kokoro(progress).unwrap();
         assert!(speech.gigaam_ready() && speech.kokoro_ready());
         assert!(!speech.vosk_ready());
-        let audio = speech.synthesize("Everything is fine.", Voice::Kokoro, true).unwrap();
+        let audio = speech
+            .synthesize("Everything is fine.", Voice::Kokoro, true)
+            .unwrap();
         assert!(audio.len() > 44_100);
     }
 
@@ -1314,11 +1544,15 @@ mod tests {
         let gguf = isolated.path().join("models/zonos3-mini/gguf");
         std::fs::create_dir_all(&gguf).unwrap();
         for file in ["backbone-ptq.gguf", "zac-keep2.gguf", "spk-encoder.gguf"] {
-            if file == "spk-encoder.gguf" && std::env::var_os("EFIR_TEST_ZONOS_DOWNLOAD").is_some() {
+            if file == "spk-encoder.gguf" && std::env::var_os("EFIR_TEST_ZONOS_DOWNLOAD").is_some()
+            {
                 continue;
             }
-            std::os::unix::fs::symlink(root.join("models/zonos3-mini/gguf").join(file), gguf.join(file))
-                .unwrap();
+            std::os::unix::fs::symlink(
+                root.join("models/zonos3-mini/gguf").join(file),
+                gguf.join(file),
+            )
+            .unwrap();
         }
         let custom = ProfileId::Custom(uuid::Uuid::new_v4());
         let profile = isolated.path().join("profiles").join(custom.key());
@@ -1335,7 +1569,7 @@ mod tests {
         assert!(speech.zonos_ready());
         assert!(!isolated.path().join("zonos3-mini-runtime").exists());
         for profile in [ProfileId::Eugene, custom] {
-            let voice = Voice::Zonos3Mini(profile);
+            let voice = Voice::Zonos3Mini(profile, None);
             assert!(voice.streams());
             speech.warm_voice(voice).unwrap();
             let text = "Слушай, хорошо. Встретимся 12 мая в 19:30?";
@@ -1365,6 +1599,51 @@ mod tests {
             assert_eq!(&audio[24..28], &22_050_u32.to_le_bytes());
             assert!(audio.len() > 4410 && audio[44..].iter().any(|&byte| byte != 0));
         }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "uses installed Zonos and RVC under EFIR_TEST_SPEECH_ROOT"]
+    fn zonos_rvc_converts_synthesized_audio() {
+        let root = PathBuf::from(std::env::var_os("EFIR_TEST_SPEECH_ROOT").unwrap());
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("speech/engine.py");
+        let speech = Speech::new(root, script);
+        let text = "Привет! Сегодня хорошая погода.";
+        let plain = Voice::Zonos3Mini(ProfileId::Eugene, None);
+        let converted = Voice::Zonos3Mini(
+            ProfileId::Eugene,
+            Some((SileroVoice::Klyukvin, RvcTuning::default())),
+        );
+        let capture = |voice| {
+            let start = std::time::Instant::now();
+            let mut first = None;
+            let mut audio = Vec::new();
+            speech
+                .stream_voice_report(
+                    voice, text, true, false, false,
+                    |block| {
+                        first.get_or_insert_with(|| start.elapsed());
+                        audio.extend(block);
+                        true
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            eprintln!(
+                "{} bytes, first {:?}, total {:?}",
+                audio.len(),
+                first,
+                start.elapsed(),
+            );
+            assert!(audio.len() >= 2 * voice.output_rate() as usize);
+            assert!(audio.chunks_exact(2).any(|s| {
+                i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 100
+            }));
+            audio
+        };
+        speech.warm_voice(plain).unwrap();
+        assert_ne!(capture(plain), capture(converted));
+        capture(converted);
     }
 
     #[test]

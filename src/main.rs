@@ -28,6 +28,16 @@ fn main() {
         on_key: Some(ui::on_key),
         scenes: &[
             ("chat", app::State::example),
+            #[cfg(feature = "ui-checks")]
+            ("live-starting", |s| {
+                s.example_live(app::LivePhase::Starting, false)
+            }),
+            #[cfg(feature = "ui-checks")]
+            ("live-listening", |s| {
+                s.example_live(app::LivePhase::Active, true)
+            }),
+            #[cfg(feature = "ui-checks")]
+            ("live-reply", app::State::example_live_reply),
             ("fast-chat", |s| {
                 s.example();
                 s.settings = settings::Settings {
@@ -96,6 +106,7 @@ fn main() {
         ..rune::AppSpec::new("Эфир", (980.0, 740.0), app::State::new, ui::view)
     };
     rune::App::new(app)
+        .prewarm_shaders([rune::ShaderSpec::new(ui::LIVE_WAVE)])
         .in_window_popup_menus(!rune::popup_menu_supported())
         .run();
 }

@@ -18,11 +18,17 @@ const KEYCHAIN_ACCOUNT: &str = "OpenCode Go";
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TtsEngine {
-    #[cfg_attr(not(target_os = "macos"), default)]
-    #[cfg_attr(not(target_os = "macos"), serde(alias = "f5-ru", alias = "audio8", alias = "qwen"))]
+    #[cfg_attr(not(any(target_os = "macos", windows)), default)]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        serde(alias = "f5-ru", alias = "audio8", alias = "qwen")
+    )]
     Vosk,
     #[cfg_attr(target_os = "macos", default)]
-    #[cfg_attr(target_os = "macos", serde(alias = "f5-ru", alias = "audio8", alias = "qwen"))]
+    #[cfg_attr(
+        target_os = "macos",
+        serde(alias = "f5-ru", alias = "audio8", alias = "qwen")
+    )]
     Silero,
     Piper,
     #[serde(rename = "tiny-voca-ru")]
@@ -34,6 +40,7 @@ pub enum TtsEngine {
     #[serde(rename = "qwen-ru")]
     QwenRu,
     #[serde(rename = "zonos3-mini")]
+    #[cfg_attr(windows, default)]
     Zonos3Mini,
 }
 
@@ -47,7 +54,10 @@ pub enum QwenSize {
 }
 
 pub const QWEN_SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-pub const ZONOS_SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+pub const ZONOS_SUPPORTED: bool = cfg!(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64")
+));
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Deserialize, Serialize)]
 pub enum TinyVocaRuVoice {
@@ -223,6 +233,9 @@ pub struct Settings {
     pub qwen_ru_profile: ProfileId,
     pub qwen_size: QwenSize,
     pub zonos_profile: ProfileId,
+    pub zonos_whole_reply: bool,
+    pub zonos_stress: bool,
+    pub zonos_rvc_voice: Option<SileroVoice>,
     pub auto_speak: bool,
 }
 
@@ -230,10 +243,19 @@ impl Settings {
     pub const DEEPSEEK_FAST: &str = "deepseek-v4.1-flash-fast";
 
     pub fn current_rvc(&self) -> Option<RvcTuning> {
-        self.silero_voice.is_rvc().then(|| {
+        self.rvc_tuning_for(self.silero_voice)
+    }
+
+    pub fn zonos_rvc(&self) -> Option<(SileroVoice, RvcTuning)> {
+        let speaker = self.zonos_rvc_voice?;
+        Some((speaker, self.rvc_tuning_for(speaker)?))
+    }
+
+    fn rvc_tuning_for(&self, speaker: SileroVoice) -> Option<RvcTuning> {
+        speaker.is_rvc().then(|| {
             let mut tuning = self
                 .rvc_tuning
-                .get(&self.silero_voice)
+                .get(&speaker)
                 .copied()
                 .unwrap_or_default();
             tuning.pitch = tuning.pitch.clamp(-4, 4);
@@ -301,7 +323,10 @@ impl Default for Settings {
             kokoro_ru_voice: KokoroRuVoice::default(),
             qwen_ru_profile: ProfileId::default(),
             qwen_size: QwenSize::default(),
-            zonos_profile: ProfileId::Eugene,
+            zonos_profile: if cfg!(windows) { ProfileId::Custom(uuid::Uuid::from_u128(0x740ede9fdf6c402fb0fb38006480e097)) } else { ProfileId::Eugene },
+            zonos_whole_reply: false,
+            zonos_stress: false,
+            zonos_rvc_voice: None,
             auto_speak: true,
         }
     }

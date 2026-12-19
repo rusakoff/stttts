@@ -177,11 +177,104 @@ pub struct Live {
     pub phase: LivePhase,
     pub talking: bool,
     pub pending: usize,
+    pub mic_level: rune::Live<f32>,
     #[cfg(target_os = "macos")]
     system_echo_cancellation: bool,
     input: String,
     early: Option<EarlyReply>,
     tried_early: bool,
+    echo_text: String,
+    echo_until: Option<Instant>,
+    echo_candidate: bool,
+    speech_over_reply: bool,
+}
+
+// Recognizers often change punctuation or a word in leaked playback. Require a
+// strong ordered match so an unrelated interruption containing shared words survives.
+fn is_playback_echo(text: &str, reference: &str) -> bool {
+    fn words(s: &str) -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect()
+    }
+    let mut input = words(text);
+    let mut output = words(reference);
+    input.truncate(256);
+    if output.len() > 512 {
+        output.drain(..output.len() - 512);
+    }
+    if input.len() == 1 && is_stop_command(text) {
+        return output.contains(&input[0]);
+    }
+    if input.len() < 2 || output.is_empty() {
+        return false;
+    }
+    fn similar(a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        if a.len().min(b.len()) < 5 || a.len().abs_diff(b.len()) > 1 {
+            return false;
+        }
+        let (mut i, mut j, mut errors) = (0, 0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                i += 1;
+                j += 1;
+            } else {
+                errors += 1;
+                if errors > 1 {
+                    return false;
+                }
+                if a.len() >= b.len() {
+                    i += 1;
+                }
+                if b.len() >= a.len() {
+                    j += 1;
+                }
+            }
+        }
+        errors + (a.len() - i) + (b.len() - j) <= 1
+    }
+    let mut previous = vec![0usize; output.len() + 1];
+    for word in &input {
+        let mut current = vec![0; output.len() + 1];
+        for (i, other) in output.iter().enumerate() {
+            current[i + 1] = if similar(word, other) {
+                previous[i] + 1
+            } else {
+                previous[i + 1].max(current[i])
+            };
+        }
+        previous = current;
+    }
+    previous[output.len()] * 4 >= input.len() * 3
+}
+
+fn interruption_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphabetic())
+        .filter(|word| !word.is_empty())
+}
+
+fn is_stop_command(text: &str) -> bool {
+    let mut words = interruption_words(text);
+    words.next().is_some_and(|word| {
+        matches!(
+            word.to_lowercase().as_str(),
+            "стоп" | "подожди" | "погоди" | "остановись"
+        )
+    }) && words.next().is_none()
+}
+
+fn is_spoken_interruption(text: &str) -> bool {
+    is_stop_command(text)
+        || interruption_words(text)
+            .filter(|word| word.chars().count() >= 2)
+            .nth(1)
+            .is_some()
 }
 
 impl Live {
@@ -191,12 +284,24 @@ impl Live {
             phase: LivePhase::Starting,
             talking: false,
             pending: 0,
+            mic_level: rune::Live::new(0.0),
             #[cfg(target_os = "macos")]
             system_echo_cancellation: true,
             input: String::new(),
             early: None,
             tried_early: false,
+            echo_text: String::new(),
+            echo_until: None,
+            echo_candidate: false,
+            speech_over_reply: false,
         }
+    }
+
+    fn echo(&self, text: &str, playing: bool) -> bool {
+        (playing
+            || self.echo_candidate
+            || self.echo_until.is_some_and(|until| Instant::now() < until))
+            && is_playback_echo(text, &self.echo_text)
     }
 
     fn discard_early(&mut self) {
@@ -320,6 +425,9 @@ struct Playback {
     sentences: Sentences,
     queue: VecDeque<String>,
     reply_chars: usize,
+    zonos_whole_reply: bool,
+    zonos_stress: bool,
+    xvibe_stress: bool,
     ready: VecDeque<Prepared>,
     waiting_for_context: bool,
     synthesizing: bool,
@@ -347,9 +455,15 @@ impl Playback {
     }
 
     fn next_text(&mut self, english_ready: bool) -> Option<String> {
+        if matches!(self.voice, Voice::Zonos3Mini(..)) && self.zonos_whole_reply {
+            if !self.closed || self.queue.is_empty() {
+                return None;
+            }
+            return Some(self.queue.drain(..).collect::<Vec<_>>().join(" "));
+        }
         if matches!(
             self.voice,
-            Voice::Zonos3Mini(_) | Voice::XVibePocketTts { .. }
+            Voice::Zonos3Mini(..) | Voice::XVibePocketTts { .. }
         ) {
             if self.reply_chars <= PASSAGE_CHAR_LIMIT {
                 return if self.closed {
@@ -409,6 +523,8 @@ pub struct State {
     pub models: Vec<Model>,
     pub progress: String,
     pub notice: String,
+    pub sidebar_visible: bool,
+    pub composer_visible: bool,
     pub chats: Vec<Chat>,
     pub active: usize,
     pub reply: Option<Reply>,
@@ -473,6 +589,8 @@ impl State {
             settings,
             composer_sound: None,
             notice,
+            sidebar_visible: true,
+            composer_visible: true,
             gigaam_ready,
             vosk_ready,
             silero_ready,
@@ -520,7 +638,7 @@ impl State {
                 | Voice::TinyVocaRu { .. }
                 | Voice::XVibePocketTts { .. }
                 | Voice::QwenRu(..)
-                | Voice::Zonos3Mini(_)
+                | Voice::Zonos3Mini(..)
                 | Voice::Silero { .. }
                 | Voice::OpenVoice { .. }
         ) && self.voice_ready(selected)
@@ -588,8 +706,8 @@ impl State {
             Voice::QwenRu(id, size) => {
                 self.qwen_ready_for(size) && self.profiles.iter().any(|p| p.id == id)
             }
-            Voice::Zonos3Mini(id) => {
-                self.zonos_ready && self.profiles.iter().any(|profile| profile.id == id)
+            Voice::Zonos3Mini(id, rvc) => {
+                self.zonos_ready && (rvc.is_none() || self.rvc_ready) && self.profiles.iter().any(|profile| profile.id == id)
             }
         }
     }
@@ -625,6 +743,12 @@ impl State {
 
     pub fn is_speaking(&self) -> bool {
         self.playback.as_ref().is_some_and(|p| p.active.is_some())
+    }
+
+    pub fn live_is_speaking(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|p| p.live && !p.dispatching && p.active.is_some())
     }
 
     pub fn replaying_message(&self, index: usize, comparison: bool) -> bool {
@@ -710,7 +834,7 @@ impl State {
         let selected = voice(self.composer_sound());
         if matches!(
             selected,
-            Voice::QwenRu(..) | Voice::OpenVoice { .. } | Voice::Zonos3Mini(_)
+            Voice::QwenRu(..) | Voice::OpenVoice { .. } | Voice::Zonos3Mini(..)
         ) && self.voice_ready(selected)
         {
             self.warm(selected);
@@ -797,7 +921,7 @@ impl State {
         if matches!(
             voice(&self.settings),
             Voice::QwenRu(current, _)
-                | Voice::Zonos3Mini(current)
+                | Voice::Zonos3Mini(current, _)
                 | Voice::OpenVoice { profile: current, .. }
                 | Voice::XVibePocketTts { speaker: XVibeVoice::Profile(current) }
                 if current == id
@@ -869,7 +993,7 @@ impl State {
         let selected = voice(&settings);
         match selected {
             Voice::OpenVoice { profile: id, .. }
-            | Voice::Zonos3Mini(id)
+            | Voice::Zonos3Mini(id, _)
             | Voice::XVibePocketTts {
                 speaker: XVibeVoice::Profile(id),
             } if !self.profiles.iter().any(|profile| profile.id == id) => {
@@ -904,7 +1028,10 @@ impl State {
             Voice::Piper if !self.piper_ready => Some(Install::Piper),
             Voice::TinyVocaRu { .. } if !self.tiny_voca_ru_ready => Some(Install::TinyVocaRu),
             Voice::XVibePocketTts { .. } if !self.xvibe_ready => Some(Install::XVibePocketTts),
-            Voice::Zonos3Mini(_) if !self.zonos_ready => Some(Install::Zonos3Mini),
+            Voice::Zonos3Mini(..) if !self.zonos_ready => Some(Install::Zonos3Mini),
+            Voice::Zonos3Mini(_, Some(_)) if !self.rvc_ready => {
+                Some(Install::Rvc(SileroVersion::V56))
+            }
             Voice::QwenRu(_, QwenSize::Ru17) if !self.qwen_ru_ready => Some(Install::QwenRu),
             Voice::QwenRu(_, QwenSize::Base06) if !self.qwen_compact_ready => {
                 Some(Install::QwenCompact)
@@ -1007,6 +1134,11 @@ impl State {
 
     fn request(&mut self, text: String, live: bool) {
         self.cancel_reply();
+        if live {
+            if let Some(session) = &mut self.live {
+                session.echo_text.push(' ');
+            }
+        }
         self.notice.clear();
         let reply = self.start_reply(text, live);
         let id = reply.id;
@@ -1156,11 +1288,8 @@ impl State {
     }
 
     pub fn compare_zonos_passage(&mut self, text: &str, profile: ProfileId, whole: bool) {
-        let selected = Voice::Zonos3Mini(profile);
-        if !whole {
-            self.replay_voice(text, selected, false);
-            return;
-        }
+        let rvc = self.editor.as_ref().and_then(|e| e.values.zonos_rvc());
+        let selected = Voice::Zonos3Mini(profile, rvc);
         if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
             return;
         }
@@ -1168,10 +1297,39 @@ impl State {
         self.begin_playback(id, selected, false, None, false);
         if let Some(audio) = self.playback.as_mut().filter(|audio| audio.id == id) {
             audio.replay = true;
-            audio.queue.push_back(text.to_owned());
-            audio.reply_chars = text.chars().count();
-            audio.closed = true;
+            audio.zonos_whole_reply = whole;
         }
+        self.enqueue(id, text, true);
+        self.pump();
+    }
+
+    pub fn compare_zonos_stress(&mut self, profile: ProfileId, stress: bool) {
+        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
+            return;
+        }
+        let id = self.id();
+        let rvc = self.editor.as_ref().and_then(|e| e.values.zonos_rvc());
+        let selected = Voice::Zonos3Mini(profile, rvc);
+        self.begin_playback(id, selected, false, None, false);
+        if let Some(audio) = self.playback.as_mut().filter(|audio| audio.id == id) {
+            audio.replay = true;
+            audio.zonos_stress = stress;
+        }
+        self.enqueue(id, "Привет! Всё нормально, я на связи. Вчера мы гуляли у моря и увидели старый замок. А у тебя как дела?", true);
+        self.pump();
+    }
+
+    pub fn compare_xvibe_stress(&mut self, speaker: XVibeVoice, stress: bool) {
+        if self.live.is_some() || !matches!(self.recording, Recording::Idle) {
+            return;
+        }
+        let id = self.id();
+        self.begin_playback(id, Voice::XVibePocketTts { speaker }, false, None, false);
+        if let Some(audio) = self.playback.as_mut().filter(|audio| audio.id == id) {
+            audio.replay = true;
+            audio.xvibe_stress = stress;
+        }
+        self.enqueue(id, "Привет! Всё нормально, я на связи. Вчера мы гуляли у моря и увидели старый замок. А у тебя как дела?", true);
         self.pump();
     }
 
@@ -1234,6 +1392,14 @@ impl State {
             },
             queue: VecDeque::new(),
             reply_chars: 0,
+            zonos_whole_reply: self.settings.zonos_whole_reply,
+            xvibe_stress: true,
+            zonos_stress: self
+                .editor
+                .as_ref()
+                .map_or(self.composer_sound().zonos_stress, |editor| {
+                    editor.values.zonos_stress
+                }),
             ready: sample.into_iter().map(Prepared::Wav).collect(),
             waiting_for_context: false,
             synthesizing: false,
@@ -1244,7 +1410,7 @@ impl State {
         });
         if live {
             #[cfg(target_os = "macos")]
-            let held = self.engine.voice_io.hold_input(id);
+            let held = self.engine.voice_io.begin_reply(id);
             #[cfg(not(target_os = "macos"))]
             let held = self.engine.microphone.set_live_muted(true).map(drop);
             if let Err(error) = held {
@@ -1267,12 +1433,32 @@ impl State {
 
     pub fn warm(&self, voice: Voice) {
         let engine = Arc::clone(&self.engine);
+        let stress = self
+            .editor
+            .as_ref()
+            .map_or(self.settings.zonos_stress, |editor| {
+                editor.values.zonos_stress
+            });
         self.runtime.spawn_blocking(move || {
             let _ = engine.speech.warm_voice(voice);
+            if stress && matches!(voice, Voice::Zonos3Mini(..)) {
+                let _ = engine.speech.warm_zonos_accent();
+            }
         });
     }
 
     fn enqueue(&mut self, id: u32, text: &str, final_delta: bool) {
+        if self.playback.as_ref().is_some_and(|p| p.id == id && p.live) {
+            if let Some(live) = &mut self.live {
+                live.echo_text.push_str(text);
+                if live.echo_text.len() > 32000 {
+                    let start = live
+                        .echo_text
+                        .floor_char_boundary(live.echo_text.len() - 16000);
+                    live.echo_text.drain(..start);
+                }
+            }
+        }
         if let Some(audio) = self
             .playback
             .as_mut()
@@ -1307,6 +1493,11 @@ impl State {
         let Some(playback) = self.playback.take() else {
             return;
         };
+        if playback.live {
+            if let Some(live) = &mut self.live {
+                live.echo_until = Some(Instant::now() + Duration::from_secs(8));
+            }
+        }
         playback.cancelled.store(true, Ordering::Release);
         #[cfg(target_os = "macos")]
         if playback.live {
@@ -1348,16 +1539,15 @@ impl State {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                let wav = match prepared {
-                    Prepared::Stream(rate, parts) => {
-                        play_stream(rate, parts, &cancelled, id, clip, &events, buffer_replay);
-                        return;
-                    }
-                    Prepared::Wav(wav) => wav,
-                };
                 #[cfg(target_os = "macos")]
                 if live {
-                    let result = engine.voice_io.queue(id, clip, wav).and_then(|queued| {
+                    let result = match prepared {
+                        Prepared::Stream(rate, parts) => {
+                            engine.voice_io.stream(id, clip, rate, parts)
+                        }
+                        Prepared::Wav(wav) => engine.voice_io.queue(id, clip, wav),
+                    }
+                    .and_then(|queued| {
                         queued
                             .then_some(())
                             .ok_or_else(|| "Воспроизведение остановлено.".to_owned())
@@ -1366,7 +1556,12 @@ impl State {
                     return;
                 }
                 let _ = (engine, live);
-                play_clip(&wav, &cancelled, id, clip, &events);
+                match prepared {
+                    Prepared::Stream(rate, parts) => {
+                        play_stream(rate, parts, &cancelled, id, clip, &events, buffer_replay);
+                    }
+                    Prepared::Wav(wav) => play_clip(&wav, &cancelled, id, clip, &events),
+                }
             });
         }
 
@@ -1392,6 +1587,8 @@ impl State {
                 };
                 let cancelled = Arc::clone(&audio.cancelled);
                 let opening = audio.clip == 0 && audio.ready.is_empty();
+                let zonos_stress = audio.zonos_stress;
+                let xvibe_stress = audio.xvibe_stress;
                 audio.synthesizing = true;
                 self.runtime.spawn_blocking(move || {
                     if cancelled.load(Ordering::Acquire) {
@@ -1405,9 +1602,17 @@ impl State {
                         }
                         engine
                             .speech
-                            .stream_voice(voice, &text, opening, |pcm| {
-                                !cancelled.load(Ordering::Acquire) && sender.send(pcm).is_ok()
-                            })
+                            .stream_voice_report(
+                                voice,
+                                &text,
+                                opening,
+                                zonos_stress,
+                                xvibe_stress,
+                                |pcm| {
+                                    !cancelled.load(Ordering::Acquire) && sender.send(pcm).is_ok()
+                                },
+                                |_| {},
+                            )
                             .map(|()| None)
                     } else {
                         engine.speech.synthesize(&text, voice, opening).map(Some)
@@ -1489,14 +1694,16 @@ impl State {
         let id = self.id();
         self.prepare_live_connection();
         let quick = self.settings.fast_chat();
-        self.live = Some(Live::new(id));
+        let live = Live::new(id);
+        let mic_level = live.mic_level.clone();
+        self.live = Some(live);
         self.warm_playback(voice(self.composer_sound()));
         let engine = Arc::clone(&self.engine);
         let events = self.events.clone();
         self.runtime.spawn_blocking(move || {
             events.send(Event::LiveStarted(
                 id,
-                engine.start_live(id, events.clone(), quick),
+                engine.start_live(id, events.clone(), quick, mic_level),
             ));
         });
     }
@@ -1673,7 +1880,7 @@ impl State {
                         let selected = voice(self.composer_sound());
                         if !matches!(
                             selected,
-                            Voice::QwenRu(..) | Voice::OpenVoice { .. } | Voice::Zonos3Mini(_)
+                            Voice::QwenRu(..) | Voice::OpenVoice { .. } | Voice::Zonos3Mini(..)
                         ) && self.voice_ready(selected)
                         {
                             self.warm(selected);
@@ -1742,7 +1949,15 @@ impl State {
                         }
                         self.notice = MODELS_INSTALLED.into();
                         if let Some(settings) = self.pending_save.take() {
-                            self.save(settings);
+                            if kind == Install::Zonos3Mini
+                                && matches!(voice(&settings), Voice::Zonos3Mini(_, Some(_)))
+                                && !self.rvc_ready
+                            {
+                                self.pending_save = Some(settings);
+                                self.install(Install::Rvc(SileroVersion::V56));
+                            } else {
+                                self.save(settings);
+                            }
                         } else if cfg!(windows)
                             && kind == Install::GigaAm
                             && matches!(voice(&self.settings), Voice::Vosk { .. })
@@ -1860,17 +2075,39 @@ impl State {
                     self.notice = error;
                 }
             }
-            // Ignore any input already in flight when we locked the microphone.
-            Event::SpeechStart(_) | Event::Recognizing(_) | Event::Transcript(_, _)
-                if self.playback.as_ref().is_some_and(|p| p.live) => {}
-            Event::EarlyTranscript(id, pause, text) => self.start_early(id, pause, text),
+            Event::InterruptTranscript(id, playback, text) => {
+                if self
+                    .playback
+                    .as_ref()
+                    .is_some_and(|p| p.live && p.id == playback)
+                    && self.live.as_ref().is_some_and(|live| {
+                        live.id == id && live.pending > 0 && !live.echo(&text, true)
+                    })
+                    && is_spoken_interruption(&text)
+                {
+                    self.cancel_reply();
+                }
+            }
+            Event::EarlyTranscript(id, pause, text) => {
+                if !self.live.as_ref().is_some_and(|live| {
+                    live.id == id
+                        && (live.echo(&text, self.playback.as_ref().is_some_and(|p| p.live))
+                            || (live.speech_over_reply && is_stop_command(&text)))
+                }) {
+                    self.start_early(id, pause, text);
+                }
+            }
             Event::SpeechResumed(id) => {
                 if let Some(live) = self.matching_live(id) {
                     live.discard_early();
                 }
             }
             Event::SpeechStart(id) => {
+                let playing = self.playback.as_ref().is_some_and(|p| p.live);
                 if let Some(live) = self.matching_live(id) {
+                    live.speech_over_reply = playing;
+                    live.echo_candidate =
+                        playing || live.echo_until.is_some_and(|until| Instant::now() < until);
                     live.discard_early();
                     live.tried_early = false;
                     live.talking = true;
@@ -1897,8 +2134,27 @@ impl State {
                 }
             }
             Event::Transcript(id, result) => {
+                let playing = self.playback.as_ref().is_some_and(|p| p.live);
+                if let Ok(transcript) = &result
+                    && let Some(live) = self.matching_live(id).filter(|live| live.pending > 0)
+                {
+                    let echo = live.echo(&transcript.text, playing);
+                    let over_reply = live.speech_over_reply;
+                    let stop = over_reply && is_stop_command(&transcript.text);
+                    if echo || stop || (over_reply && !is_spoken_interruption(&transcript.text)) {
+                        live.pending -= 1;
+                        live.echo_candidate = false;
+                        live.talking = false;
+                        live.discard_early();
+                        if stop && !echo && playing {
+                            self.cancel_reply();
+                        }
+                        return;
+                    }
+                }
                 if let Some(live) = self.matching_live(id).filter(|live| live.pending > 0) {
                     live.pending -= 1;
+                    live.echo_candidate = false;
                     match result {
                         Ok(transcript) if !transcript.text.trim().is_empty() => {
                             live.talking = false;
@@ -1973,7 +2229,7 @@ impl State {
     pub fn example(&mut self) {
         self.chat_mut().messages = vec![
             ChatMessage { spoken: None, role: Role::User, content: "Что такое живой разговор?".into() },
-            ChatMessage { spoken: None, role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЧтобы задать следующий вопрос, дождитесь окончания ответа или остановите звук.".into() },
+            ChatMessage { spoken: None, role: Role::Assistant, content: "Это голосовой режим. После короткой паузы Эфир распознаёт вашу реплику и озвучивает ответ по мере его появления.\n\nЧтобы задать следующий вопрос, начните говорить.".into() },
             ChatMessage { spoken: None, role: Role::User, content: "Тогда расскажи про локальные голоса.".into() },
         ];
         self.chat_mut().draft = TextEdit::new("Как выбрать голос для разговора?");
@@ -1982,6 +2238,27 @@ impl State {
         self.gigaam_ready = true;
         self.vosk_ready = true;
         self.silero_ready = true;
+    }
+
+    #[cfg(feature = "ui-checks")]
+    pub fn example_live(&mut self, phase: LivePhase, talking: bool) {
+        self.example();
+        let mut live = Live::new(0);
+        live.phase = phase;
+        live.talking = talking;
+        live.mic_level.set(0.55);
+        self.live = Some(live);
+    }
+
+    #[cfg(feature = "ui-checks")]
+    pub fn example_live_reply(&mut self) {
+        self.example_live(LivePhase::Active, false);
+        self.begin_playback(1, Voice::Kokoro, false, Some(Vec::new()), false);
+        if let Some(audio) = &mut self.playback {
+            audio.ready.clear();
+            audio.live = true;
+            audio.active = Some(1);
+        }
     }
 }
 
@@ -2128,14 +2405,142 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_panel_takes_the_composers_place_without_resizing_the_transcript() {
+        for size in [(980.0, 740.0), (490.0, 560.0)] {
+            let mut state = State::new();
+            state.example();
+            let draft = state.chat().draft.text.clone();
+            let mut rt =
+                rune::Runtime::new(state, crate::ui::view, size, rune::Env::new(true, 1.0));
+            let rect = |rt: &rune::Runtime<State>, key| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            rt.frame(1.0 / 60.0);
+            let transcript = rect(&rt, "transcript");
+            rt.update(|s, tx| {
+                tx.instant();
+                s.live = Some(Live::new(0));
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rect(&rt, "transcript"), transcript);
+            let panel = rect(&rt, "live-panel");
+            rt.update(|s, _| {
+                let live = s.live.as_mut().unwrap();
+                live.phase = LivePhase::Active;
+                live.talking = true;
+                live.mic_level.set(0.8);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rect(&rt, "live-panel"), panel);
+            assert_eq!(rect(&rt, "transcript"), transcript);
+            rt.update(|s, _| {
+                s.live = None;
+                assert_eq!(s.chat().draft.text, draft);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rect(&rt, "transcript"), transcript);
+            assert!(rt.find("composer").is_some());
+        }
+    }
+
+    #[test]
+    fn navigation_replaces_the_whole_screen_on_the_first_frame() {
+        for size in [(980.0, 740.0), (490.0, 560.0)] {
+            let mut state = State::new();
+            state.example();
+            let mut runtime =
+                rune::Runtime::new(state, crate::ui::view, size, rune::Env::new(true, 1.0));
+            runtime.frame(1.0 / 60.0);
+
+            for (button, outgoing, incoming) in [
+                ("recognition-status", "conversation", "model-library"),
+                ("Разговор", "model-library", "chat-settings"),
+                ("close-settings", "settings", "conversation"),
+                ("new-chat", "message-0", "composer"),
+            ] {
+                let (x, y) = runtime.find(button).unwrap();
+                runtime.pointer_move(x, y);
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(1.0 / 60.0);
+                let elements = runtime.elements();
+                assert!(
+                    elements.iter().all(|e| e.key.as_deref() != Some(outgoing)),
+                    "{outgoing} is still present after pressing {button} at {size:?}"
+                );
+                let screen = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(incoming))
+                    .unwrap();
+                assert_eq!(screen.opacity, 1.0, "{incoming} at {size:?}");
+                assert_eq!(screen.rect, screen.target, "{incoming} at {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn panels_toggle_independently_and_preserve_the_draft() {
+        for size in [(980.0, 740.0), (490.0, 560.0)] {
+            let mut state = State::new();
+            state.example();
+            state.settings.topic = "Очень длинное название разговора ".repeat(10);
+            let draft = state.chat().draft.text.clone();
+            let mut runtime =
+                rune::Runtime::new(state, crate::ui::view, size, rune::Env::new(true, 1.0));
+            runtime.frame(1.0 / 60.0);
+            let panels = ["chat-tabs", "composer-area"];
+            let buttons = ["toggle-sidebar", "toggle-composer"];
+            let anchors = buttons.map(|key| runtime.find(key).unwrap());
+            let click = |rt: &mut rune::Runtime<State>, key| {
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_move(x, y);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(1.0 / 60.0);
+            };
+            for (i, button) in buttons.iter().enumerate() {
+                click(&mut runtime, button);
+                for (j, panel) in panels.iter().enumerate() {
+                    assert_eq!(
+                        runtime
+                            .elements()
+                            .iter()
+                            .any(|e| e.key.as_deref() == Some(panel)),
+                        j > i,
+                        "{panel} at {size:?}"
+                    );
+                }
+                assert_eq!(buttons.map(|key| runtime.find(key).unwrap()), anchors);
+            }
+            assert!(runtime.find("new-chat").is_some());
+            assert!(runtime.find("open-settings").is_some());
+            for button in buttons {
+                click(&mut runtime, button);
+            }
+            for panel in panels {
+                assert!(runtime.find(panel).is_some());
+            }
+            runtime.update(|state, _| assert_eq!(state.chat().draft.text, draft));
+        }
+    }
+
+    #[test]
     fn composer_stays_fixed_and_history_keeps_its_position() {
         let keys = [
             "composer-scroll",
             "record",
             "live-chat",
             "stop-audio",
+            "composer-status",
             "send",
             "composer-models",
+            "composer-model",
+            "composer-tts",
+            "composer-voice",
         ];
         for size in [(980.0, 740.0), (490.0, 560.0)] {
             let mut state = State::new();
@@ -2183,6 +2588,7 @@ mod tests {
             runtime.update(|s, _| {
                 s.notice = "Проверьте подключение. ".repeat(9);
                 s.recording = Recording::Recognizing;
+                s.settings.model = "long-model-id-".repeat(12);
                 s.chat_mut().messages.push(ChatMessage::new(
                     Role::Assistant,
                     "Новое сообщение.".into(),
@@ -2202,7 +2608,13 @@ mod tests {
             assert!(runtime.scroll_offset_f64("messages").unwrap().1 > scrolled);
             assert!(runtime.find("jump-latest").is_none());
             assert_eq!(positions(&runtime), baseline);
-            runtime.update(|s, _| s.recording = Recording::Idle);
+            runtime.update(|s, _| {
+                s.recording = Recording::Idle;
+                s.chat_mut().draft = TextEdit::new("Короткая реплика");
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.scroll_offset_f64("composer-scroll").unwrap().1, 0.0);
+            assert_eq!(positions(&runtime), baseline);
         }
     }
 
@@ -2394,7 +2806,7 @@ mod tests {
         let opener = "Привет! Всё нормально, на связи.";
         let question = "А у тебя как?";
         for selected in [
-            Voice::Zonos3Mini(ProfileId::Eugene),
+            Voice::Zonos3Mini(ProfileId::Eugene, None),
             Voice::XVibePocketTts {
                 speaker: XVibeVoice::Profile(ProfileId::Eugene),
             },
@@ -2420,11 +2832,38 @@ mod tests {
     }
 
     #[test]
+    fn zonos_whole_reply_waits_until_stream_finishes() {
+        let (mut state, _) = provisional();
+        state.settings.zonos_whole_reply = true;
+        state.begin_playback(
+            42,
+            Voice::Zonos3Mini(ProfileId::Eugene, None),
+            false,
+            Some(vec![]),
+            true,
+        );
+        state.playback.as_mut().unwrap().closed = false;
+        let sentence = "Сегодня мы встретились с друзьями и пошли гулять по парку.";
+        let text = format!(
+            "{} Завтра пойдём снова.",
+            format!("{sentence} ").repeat(4).trim()
+        );
+        state.enqueue(42, &text, false);
+        assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
+        state.enqueue(42, "", true);
+        assert_eq!(
+            state.playback.as_mut().unwrap().next_text(false).as_deref(),
+            Some(text.as_str())
+        );
+        assert_eq!(state.playback.as_mut().unwrap().next_text(false), None);
+    }
+
+    #[test]
     fn zonos_starts_long_replies_before_the_text_is_complete() {
         let (mut state, _) = provisional();
         state.begin_playback(
             42,
-            Voice::Zonos3Mini(ProfileId::Eugene),
+            Voice::Zonos3Mini(ProfileId::Eugene, None),
             false,
             Some(vec![]),
             true,
@@ -2611,6 +3050,51 @@ mod tests {
             assert_eq!(state.chat().messages[1].content, answer);
             assert_eq!(state.playback.as_ref().unwrap().queue, [answer]);
         }
+    }
+
+    #[test]
+    fn playback_echo_matches_approximate_phrases_but_not_new_speech() {
+        let answer = "Похоже, вы повторили мою фразу. Давайте по делу: что переводим — язык, направление и объём?";
+        assert!(is_playback_echo(
+            "давайте по делу что переводим язык направление и объём",
+            answer
+        ));
+        assert!(is_playback_echo(
+            "давайте по делу что перевести язык направление и объём",
+            answer
+        ));
+        assert!(!is_playback_echo(
+            "Подожди, переведи пожалуйста на английский",
+            answer
+        ));
+        assert!(!is_playback_echo("стоп", answer));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn live_preview_stops_the_matching_reply_without_closing_the_mic_turn() {
+        let (mut state, _) = provisional();
+        let reply = state.live.as_mut().unwrap().early.take().unwrap().reply;
+        state.begin_playback(reply.id, reply.voice, true, Some(Vec::new()), false);
+        state.reply = Some(reply);
+        state.live.as_mut().unwrap().echo_text = "Скажите стоп в любой момент.".into();
+
+        let mut tx = Tx::default();
+        for (playback, text) in [(41, "другой вопрос"), (42, "скажите стоп"), (42, "стоп")]
+        {
+            state.handle(
+                Event::InterruptTranscript(1, playback, text.into()),
+                &mut tx,
+            );
+            assert!(state.playback.is_some());
+        }
+        state.handle(
+            Event::InterruptTranscript(1, 42, "другой вопрос".into()),
+            &mut tx,
+        );
+        assert!(state.reply.is_none() && state.playback.is_none());
+        let live = state.live.as_ref().unwrap();
+        assert!(live.talking && live.pending == 1);
     }
 
     #[test]

@@ -33,7 +33,12 @@ struct LiveGate {
 pub enum LiveMicEvent {
     Start,
     Resumed,
-    Preview(Vec<u8>, crate::live_voice::PauseHint),
+    Level(f32),
+    Preview {
+        wav: Vec<u8>,
+        pause: Option<crate::live_voice::PauseHint>,
+        playback: Option<u32>,
+    },
     Audio(Vec<u8>),
     Error(String),
     Closed,
@@ -254,6 +259,7 @@ fn listen_live(
         for frame in buffer[..consumed].chunks_exact(frame_samples) {
             let pcm = resample(frame, FRAME);
             let pcm: [i16; FRAME] = pcm.try_into().expect("fixed frame size");
+            events(LiveMicEvent::Level(crate::live_voice::speech_level(&pcm)));
             let score = vad.predict(&pcm);
             match detector.push(pcm, score) {
                 Some(TurnEvent::Start) => {
@@ -265,7 +271,11 @@ fn listen_live(
                 }
                 None => {
                     if let Some((samples, hint)) = detector.preview() {
-                        events(LiveMicEvent::Preview(pcm_wave(samples), hint));
+                        events(LiveMicEvent::Preview {
+                            wav: pcm_wave(samples),
+                            pause: Some(hint),
+                            playback: None,
+                        });
                     }
                 }
             }

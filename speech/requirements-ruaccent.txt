@@ -1,0 +1,7 @@
+ruaccent==1.6.0
+onnxruntime==1.32.0
+transformers==5.27.1
+numpy==2.5.5
+num2words==0.5.14
+pymorphy3==2.0.6
+pymorphy3-dicts-ru==2.4.417150.4580142

@@ -7,7 +7,8 @@ edition = "2024"
 ui-checks = ["rune/tooling"]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "7acc53d3edaad58b6da30998a42f7e162e780bf1", default-features = false, features = ["accessibility", "cpu-boot", "devtools", "embedded-fonts", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "png", "svg", "text-edit", "text-selection", "uber-shaders", "direct-dx12", "direct-vulkan"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7acc53d3edaad58b6da30998a42f7e162e780bf1", default-features = false, features = ["accessibility", "cpu-boot", "devtools", "embedded-fonts", "layer-effects", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "png", "svg", "text-edit", "text-selection", "direct-dx12", "direct-vulkan"] }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "7acc53d3edaad58b6da30998a42f7e162e780bf1", default-features = false }
 base64 = "0.22"
 bzip2 = "0.4"
 dirs = "6"
@@ -19,6 +20,7 @@ eventsource-stream = "0.2"
 futures-util = { version = "0.3", default-features = false }
 hound = "3.5"
 regex = "1"
+pulldown-cmark = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
@@ -43,7 +45,7 @@ sonora = "0.3.0"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat", "block2", "objc2-core-media", "std"] }
-objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVAudioBuffer", "AVAudioEngine", "AVAudioFormat", "AVAudioIONode", "AVAudioMixerNode", "AVAudioNode", "AVAudioPlayerNode", "AVAudioTime", "AVAudioTypes"] }
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVAudioBuffer", "AVAudioEngine", "AVAudioFormat", "AVAudioIONode", "AVAudioMixerNode", "AVAudioMixing", "AVAudioNode", "AVAudioPlayerNode", "AVAudioTime", "AVAudioTypes"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
